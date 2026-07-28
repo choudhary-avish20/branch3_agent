@@ -1,0 +1,38 @@
+{
+  "manifest_version": 3,
+  "name": "Demo Recorder (Prototype)",
+  "version": "0.1.0",
+  "description": "Records screen + mic and logs structured DOM events for AI-driven demo video generation.",
+
+  "permissions": [
+    "storage",
+    "tabs",
+    "scripting",
+    "offscreen",
+    "desktopCapture",
+    "activeTab",
+    "downloads"
+  ],
+
+  "host_permissions": [
+    "<all_urls>"
+  ],
+
+  "background": {
+    "service_worker": "background.js"
+  },
+
+  "action": {
+    "default_title": "Demo Recorder — click to open recorder tab"
+  },
+
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "all_frames": true,
+      "match_about_blank": false,
+      "js": ["schema.js", "content.js"],
+      "run_at": "document_start"
+    }
+  ]
+}

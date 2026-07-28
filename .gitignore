@@ -1,4 +1,4 @@
-structure.txt
+__pycache__
+.DSstore
 venv/
-demo_before.mp4
-t2_plan.md
+logs/

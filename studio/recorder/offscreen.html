@@ -1,0 +1,16 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>Demo Recorder — Offscreen</title>
+</head>
+<body>
+  <!--
+    This page is never shown to the user (Chrome renders offscreen documents
+    without a visible window). It exists purely to give us a DOM context with
+    access to getUserMedia/MediaRecorder, which service workers don't have.
+  -->
+  <script src="schema.js"></script>
+  <script src="offscreen.js"></script>
+</body>
+</html>
