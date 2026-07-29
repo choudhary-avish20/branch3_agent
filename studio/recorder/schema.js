@@ -1,3 +1,25 @@
+/**
+ * schema.js
+ *
+ * Shared event schema for the Demo Recorder extension.
+ * No DOM/window dependency -- safe to load in content scripts (as a plain
+ * <script> before content.js) AND in the background service worker
+ * (via importScripts('schema.js')).
+ *
+ * All timestamps in events are milliseconds relative to recording start
+ * (t0), NOT wall-clock time. t0 is established the moment MediaRecorder
+ * actually starts in recorder.js.
+ *
+ * IMPORTANT: everything is wrapped in an IIFE so nothing is declared
+ * directly in the shared top-level scope. Service workers can re-evaluate
+ * importScripts()'d files more than once (retries, dev-mode reloads), and a
+ * top-level `const`/`let` declared twice in the SAME global scope throws
+ * "Identifier has already been declared" -- which then fails the whole
+ * service worker registration. Only the final
+ * `self.DemoRecorderSchema = {...}` assignment touches the shared scope,
+ * and plain property assignment is safe to repeat.
+ */
+
 (function () {
   // ---- Event type constants -------------------------------------------------
 
@@ -13,19 +35,25 @@
     RECORDING_RESUMED: "recording_resumed",
   });
 
-  // ---- Runtime message types (content <-> background <-> offscreen) --------
+  // ---- Runtime message types --------------------------------------------------
+  //
+  // NOTE: capture (chooseDesktopMedia + getUserMedia + MediaRecorder) all
+  // happens directly inside recorder.js now -- there is no offscreen
+  // document in this architecture. A stream ID from chrome.desktopCapture
+  // must be consumed via getUserMedia() from the SAME context that
+  // requested it; handing it off to a separate offscreen document caused a
+  // persistent "AbortError: Error starting tab capture" that had nothing to
+  // do with which source type (screen/window/tab) was picked. background.js
+  // now only tracks recording state/timing and buffers the event log --
+  // it never touches media APIs at all.
 
   const MESSAGE_TYPES = Object.freeze({
     LOG_EVENT: "LOG_EVENT", // content.js -> background.js
-    START_RECORDING: "START_RECORDING", // popup.js -> background.js
-    STOP_RECORDING: "STOP_RECORDING", // popup.js -> background.js
+    START_RECORDING: "START_RECORDING", // recorder.js -> background.js (recording has begun, here's t0)
+    STOP_RECORDING: "STOP_RECORDING", // recorder.js -> background.js
     GET_RECORDING_STATE: "GET_RECORDING_STATE",
-
-    // background.js <-> offscreen.js
-    OFFSCREEN_START: "OFFSCREEN_START",
-    OFFSCREEN_STOP: "OFFSCREEN_STOP",
-    OFFSCREEN_READY: "OFFSCREEN_READY",
-    RECORDING_COMPLETE: "RECORDING_COMPLETE", // offscreen.js -> background.js, carries the final blob
+    RECORDING_STARTED: "RECORDING_STARTED", // background.js -> content scripts (broadcast)
+    RECORDING_STOPPED: "RECORDING_STOPPED", // background.js -> content scripts (broadcast)
   });
 
   // ---- Element descriptor shape (attached to click/input events) -----------
@@ -72,7 +100,7 @@
   // RECORDING_STARTED/STOPPED/PAUSED/RESUMED: {}
 
   // Expose to both contexts:
-  // - Content script world: attaches to `self` (== window in content scripts)
+  // - Content script / tab page world: attaches to `self` (== window)
   // - Service worker world: attaches to `self` (the worker global scope)
   self.DemoRecorderSchema = {
     EVENT_TYPES,
