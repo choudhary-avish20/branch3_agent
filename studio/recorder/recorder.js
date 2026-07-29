@@ -39,6 +39,15 @@ let mediaRecorder = null;
 let recordedChunks = [];
 let combinedStream = null;
 let audioContext = null;
+let currentSessionId = null;
+
+function generateSessionId() {
+  // Time-prefixed so sessions sort chronologically in the downloads folder,
+  // plus a short random suffix to avoid collisions if two recordings
+  // somehow start in the same millisecond.
+  const rand = Math.random().toString(36).slice(2, 8);
+  return `session-${Date.now()}-${rand}`;
+}
 
 // ---- UI helpers --------------------------------------------------------------
 
@@ -84,6 +93,7 @@ startBtn.addEventListener("click", () => {
       statusEl.textContent = "Idle";
       return;
     }
+    currentSessionId = generateSessionId();
     beginCapture(streamId).catch((err) => {
       showError("Failed to start recording: " + err);
       statusEl.textContent = "Idle";
@@ -141,6 +151,7 @@ async function beginCapture(streamId) {
   const response = await chrome.runtime.sendMessage({
     type: MESSAGE_TYPES.START_RECORDING,
     t0,
+    sessionId: currentSessionId,
   });
 
   if (!response || !response.ok) {
@@ -214,17 +225,27 @@ stopBtn.addEventListener("click", () => {
   }
 });
 
-function handleRecordingStopped() {
+async function handleRecordingStopped() {
   const blob = new Blob(recordedChunks, { type: "video/webm" });
   const url = URL.createObjectURL(blob);
 
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = `demo-recording-${Date.now()}.webm`;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 5000);
+  // Same folder as the event log (see background.js's saveEventLog),
+  // named after the sessionId shared at recording start -- this is what
+  // actually pairs the two files, rather than two independently-generated
+  // timestamps that never quite matched. Using chrome.downloads.download
+  // (rather than the earlier hidden-<a> trick) because we already know it
+  // reliably supports the "folder/filename" path structure -- the anchor
+  // download attribute's subdirectory support is less consistently
+  // documented behavior.
+  const filename = `demo-recorder/${currentSessionId}/recording.webm`;
+
+  try {
+    await chrome.downloads.download({ url, filename, saveAs: false });
+  } catch (err) {
+    showError("Recording finished, but saving the video failed: " + err);
+  } finally {
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+  }
 
   cleanupStreams();
   finishStop();

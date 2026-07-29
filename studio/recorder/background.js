@@ -24,7 +24,7 @@
  * them purely in memory.
  */
 
-importScripts("schema.js");
+importScripts("schema.js", "normalize.js");
 const { MESSAGE_TYPES } = self.DemoRecorderSchema;
 
 // ---- In-memory recording state ---------------------------------------------
@@ -32,6 +32,7 @@ const { MESSAGE_TYPES } = self.DemoRecorderSchema;
 let state = {
   isRecording: false,
   t0: null,
+  sessionId: null,
   events: [],
 };
 
@@ -74,11 +75,15 @@ async function broadcastToAllTabs(message) {
 
 // ---- Save event log to disk -------------------------------------------------
 
-async function saveEventLog(events) {
+async function saveEventLog(events, sessionId) {
   const json = JSON.stringify(events, null, 2);
   const base64 = btoa(unescape(encodeURIComponent(json)));
   const dataUrl = `data:application/json;base64,${base64}`;
-  const filename = `demo-recorder/event-log-${Date.now()}.json`;
+  // Same folder as the video (see recorder.js), named after the shared
+  // sessionId, so the two files are programmatically pairable downstream
+  // instead of relying on two independently-generated timestamps that
+  // never quite match.
+  const filename = `demo-recorder/${sessionId}/event-log.json`;
 
   await chrome.downloads.download({
     url: dataUrl,
@@ -109,10 +114,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     }
 
     case MESSAGE_TYPES.START_RECORDING: {
-      // message.t0 comes from recorder.js -- the exact moment ITS
-      // MediaRecorder actually started, since capture now happens there
-      // directly (no offscreen relay, so no timing correction needed).
-      handleStartRecording(message.t0)
+      // message.t0 and message.sessionId come from recorder.js -- t0 is the
+      // exact moment ITS MediaRecorder started; sessionId is shared with
+      // the video filename so the two files can be paired downstream.
+      handleStartRecording(message.t0, message.sessionId)
         .then(() => sendResponse({ ok: true }))
         .catch((err) => sendResponse({ ok: false, error: String(err) }));
       return true;
@@ -130,10 +135,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 });
 
-async function handleStartRecording(t0) {
+async function handleStartRecording(t0, sessionId) {
   state.events = [];
   state.isRecording = true;
   state.t0 = t0;
+  state.sessionId = sessionId;
 
   await injectContentScriptIntoAllTabs();
 
@@ -146,10 +152,15 @@ async function handleStartRecording(t0) {
 async function handleStopRecording() {
   await broadcastToAllTabs({ type: MESSAGE_TYPES.RECORDING_STOPPED });
 
-  await saveEventLog(state.events);
+  const normalized = self.DemoRecorderNormalize.normalizeEventLog(state.events);
+  console.log(
+    `[background] Normalized event log: ${state.events.length} -> ${normalized.length} events`,
+  );
+  await saveEventLog(normalized, state.sessionId);
 
   state.isRecording = false;
   state.t0 = null;
+  state.sessionId = null;
   state.events = [];
 }
 
