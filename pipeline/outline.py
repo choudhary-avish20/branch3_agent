@@ -1,20 +1,5 @@
 """
-outline.py
-
-Phase 2 of the pipeline (see ROADMAP.md): infers the overall objective and a
-structured, time-bounded step outline from the transcript + normalized event
-log of a recorded demo session.
-
-Usage:
-    python outline.py <session_folder> [--model MODEL_NAME]
-    (API key is read from the .env file in the project root as GEMINI_KEY)
-
-Input:
-    <session_folder>/transcript.json    (from transcribe.py, Phase 1)
-    <session_folder>/event-log.json     (from the Chrome extension, Phase 0)
-
-Requires:
-    pip install -r requirements.txt   (installs google-genai, pydantic)
+python outline.py <session_folder> [--model MODEL_NAME]
 """
 
 import argparse
@@ -185,7 +170,11 @@ def main() -> None:
         },
     )
 
-    outline = json.loads(response.text)
+    response_text = response.text
+    if not response_text:
+        raise RuntimeError("Gemini returned an empty response while generating the outline.")
+
+    outline = json.loads(response_text)
 
     with open(outline_path, "w", encoding="utf-8") as f:
         json.dump(outline, f, indent=2, ensure_ascii=False)
