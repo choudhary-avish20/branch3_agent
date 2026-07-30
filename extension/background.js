@@ -83,7 +83,7 @@ async function saveEventLog(events, sessionId) {
   // sessionId, so the two files are programmatically pairable downstream
   // instead of relying on two independently-generated timestamps that
   // never quite match.
-  const filename = `demo-recorder/${sessionId}/event-log.json`;
+  const filename = `sessions/${sessionId}/event-log.json`;
 
   await chrome.downloads.download({
     url: dataUrl,

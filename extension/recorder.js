@@ -229,15 +229,7 @@ async function handleRecordingStopped() {
   const blob = new Blob(recordedChunks, { type: "video/webm" });
   const url = URL.createObjectURL(blob);
 
-  // Same folder as the event log (see background.js's saveEventLog),
-  // named after the sessionId shared at recording start -- this is what
-  // actually pairs the two files, rather than two independently-generated
-  // timestamps that never quite matched. Using chrome.downloads.download
-  // (rather than the earlier hidden-<a> trick) because we already know it
-  // reliably supports the "folder/filename" path structure -- the anchor
-  // download attribute's subdirectory support is less consistently
-  // documented behavior.
-  const filename = `demo-recorder/${currentSessionId}/recording.webm`;
+  const filename = `sessions/${currentSessionId}/recording.webm`;
 
   try {
     await chrome.downloads.download({ url, filename, saveAs: false });
