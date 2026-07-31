@@ -1,47 +1,9 @@
 """
 voiceover.py
 
-Phase 5 of the pipeline (see ROADMAP.md): generates synthesized voiceover
-audio for each step's script, and records the ACTUAL generated duration per
-clip (critical input for Phase 6's retiming problem -- we already saw a
-real case in Phase 4 where target_duration_hint_ms and the eventual spoken
-length diverge significantly).
-
 Usage:
     export GEMINI_API_KEY=your_key_here
     python voiceover.py <session_folder> [--voice VOICE_NAME] [--model MODEL_NAME]
-
-Input:
-    <session_folder>/voiceover_script.json   (Phase 4)
-
-Output:
-    <session_folder>/voiceover_audio/step_<index>.wav   (one file per step)
-    <session_folder>/voiceover_manifest.json
-    Shape: [
-      { "step_index": int, "title": str, "script_text": str,
-        "target_duration_hint_ms": int, "actual_duration_ms": int,
-        "audio_path": str },
-      ...
-    ]
-
-WHY GEMINI TTS (not ElevenLabs/OpenAI): decided based on a quality/cost/
-convenience comparison at the time of building this phase -- Gemini TTS
-reuses the exact same API key and google-genai package already used for
-Phases 2-4, at meaningfully lower cost, with quality close enough for this
-use case. No voice cloning support, which isn't a requirement here. See
-ROADMAP.md Phase 5 for the recorded decision -- revisit if voiceover
-quality turns out to be a real complaint once you hear it against your
-actual demos.
-
-MODEL/VOICE NAMES: TTS model IDs and voice names on Gemini's side have
-shifted over time (this script uses "gemini-3.1-flash-tts-preview" and
-voice "Kore" as of when this was written). If this 404s or errors when you
-run it, check https://ai.google.dev/gemini-api/docs/speech-generation for
-the current model ID and voice list, and pass --model/--voice accordingly
--- don't assume the default is still correct months from now.
-
-Requires:
-    pip install -r requirements.txt   (google-genai)
 """
 
 import argparse
@@ -91,11 +53,6 @@ def get_wav_duration_ms(filename: Path) -> int:
 
 def generate_step_audio(client, model_name: str, voice_name: str, script_text: str, output_path: Path) -> None:
     from google.genai import types
-
-    # Wrapping with a style instruction, since Gemini TTS supports
-    # natural-language delivery direction (tone/pace) rather than requiring
-    # SSML. Kept generic and consistent across all steps deliberately --
-    # per-step tone variation isn't something this pipeline decides yet.
     contents = f"In a clear, friendly, professional tone, say: {script_text}"
 
     response = client.models.generate_content(

@@ -1,6 +1,8 @@
 __pycache__
-.DStore
+.DS_Store
 venv/
 logs/
 sessions/
 .env
+node_modules/
+*.pyc
