@@ -2,15 +2,17 @@
 voiceover.py
 
 Usage:
-    export GEMINI_API_KEY=your_key_here
-    python voiceover.py <session_folder> [--voice VOICE_NAME] [--model MODEL_NAME]
+    export ELEVENLABS_API_KEY=your_key_here
+    python voiceover.py <session_folder> [--voice VOICE_ID] [--model MODEL_NAME]
 """
 
 import argparse
 import json
 import os
+import subprocess
 import sys
-import wave
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import List
 
@@ -21,67 +23,69 @@ load_dotenv(ROOT_DIR / ".env")
 
 
 def get_api_key() -> str:
-    api_key = os.getenv("GEMINI_API_KEY") or os.getenv("GEMINI_KEY")
+    api_key = os.getenv("11Labs")
     if not api_key:
-        raise RuntimeError("GEMINI_API_KEY or GEMINI_KEY is not set")
-
-    if not os.getenv("GEMINI_API_KEY") and os.getenv("GEMINI_KEY"):
-        os.environ["GEMINI_API_KEY"] = api_key
+        raise RuntimeError("ELEVENLABS_API_KEY is not set")
 
     return api_key
 
 
-def save_wave_file(filename: Path, pcm_data: bytes, channels: int = 1, rate: int = 24000, sample_width: int = 2) -> None:
-    """
-    Gemini TTS returns raw PCM audio (per official examples) -- this wraps
-    it in a proper WAV container so any downstream tool (ffmpeg in Phase 6,
-    a media player for manual review) can read it directly.
-    """
-    with wave.open(str(filename), "wb") as wf:
-        wf.setnchannels(channels)
-        wf.setsampwidth(sample_width)
-        wf.setframerate(rate)
-        wf.writeframes(pcm_data)
-
-
-def get_wav_duration_ms(filename: Path) -> int:
-    with wave.open(str(filename), "rb") as wf:
-        frames = wf.getnframes()
-        rate = wf.getframerate()
-        return round((frames / rate) * 1000)
-
-
-def generate_step_audio(client, model_name: str, voice_name: str, script_text: str, output_path: Path) -> None:
-    from google.genai import types
-    contents = f"In a clear, friendly, professional tone, say: {script_text}"
-
-    response = client.models.generate_content(
-        model=model_name,
-        contents=contents,
-        config=types.GenerateContentConfig(
-            response_modalities=["AUDIO"],
-            speech_config=types.SpeechConfig(
-                voice_config=types.VoiceConfig(
-                    prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=voice_name)
-                )
-            ),
-        ),
+def get_audio_duration_ms(filename: Path) -> int:
+    """Return an encoded audio file's duration using ffprobe (bundled with ffmpeg)."""
+    result = subprocess.run(
+        [
+            "ffprobe", "-v", "error", "-show_entries", "format=duration",
+            "-of", "default=noprint_wrappers=1:nokey=1", str(filename),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
     )
+    if result.returncode != 0:
+        raise RuntimeError(f"ffprobe could not read {filename.name}: {result.stderr.strip()}")
+    try:
+        return round(float(result.stdout.strip()) * 1000)
+    except ValueError as err:
+        raise RuntimeError(f"ffprobe returned no duration for {filename.name}") from err
 
-    pcm_data = response.candidates[0].content.parts[0].inline_data.data
-    save_wave_file(output_path, pcm_data)
+
+def generate_step_audio(api_key: str, model_name: str, voice_id: str, script_text: str, output_path: Path) -> None:
+    """Create an MP3 with ElevenLabs' Create speech endpoint."""
+    request_body = json.dumps({"text": script_text, "model_id": model_name}).encode("utf-8")
+    request = urllib.request.Request(
+        f"https://api.elevenlabs.io/v1/text-to-speech/{voice_id}?output_format=mp3_44100_128",
+        data=request_body,
+        headers={
+            "xi-api-key": api_key,
+            "Content-Type": "application/json",
+            "Accept": "audio/mpeg",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=120) as response:
+            audio_data = response.read()
+    except urllib.error.HTTPError as err:
+        detail = err.read().decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"ElevenLabs returned HTTP {err.code}: {detail}") from err
+    except urllib.error.URLError as err:
+        raise RuntimeError(f"Could not reach ElevenLabs: {err.reason}") from err
+
+    if not audio_data:
+        raise RuntimeError("ElevenLabs returned an empty audio response")
+    output_path.write_bytes(audio_data)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Generate voiceover audio for a session's script.")
     parser.add_argument("session_folder", type=str)
     parser.add_argument(
-        "--model", type=str, default="gemini-3.1-flash-tts-preview",
-        help="Gemini TTS model (default: gemini-3.1-flash-tts-preview -- verify this is still current)",
+        "--model", type=str, default="eleven_multilingual_v2",
+        help="ElevenLabs TTS model (default: eleven_multilingual_v2)",
     )
     parser.add_argument(
-        "--voice", type=str, default="Kore",
-        help="Gemini prebuilt voice name (default: Kore)",
+        "--voice", type=str, default="JBFqnCBsd6RMkjVDRZzb",
+        help="ElevenLabs voice ID (default: JBFqnCBsd6RMkjVDRZzb)",
     )
     args = parser.parse_args()
 
@@ -94,31 +98,24 @@ def main() -> None:
         print(f"ERROR: voiceover_script.json not found in {session_folder}", file=sys.stderr)
         sys.exit(1)
 
-    try:
-        from google import genai
-    except ImportError:
-        print("ERROR: google-genai not installed. Run: pip install -r requirements.txt", file=sys.stderr)
-        sys.exit(1)
-
     steps = json.loads(script_path.read_text(encoding="utf-8"))
     audio_dir.mkdir(exist_ok=True)
 
     api_key = get_api_key()
-    client = genai.Client(api_key=api_key)
     manifest: List[dict] = []
 
     for step in steps:
         step_index = step["step_index"]
-        output_path = audio_dir / f"step_{step_index}.wav"
+        output_path = audio_dir / f"step_{step_index}.mp3"
 
         print(f"Generating audio for step {step_index} ('{step['title']}')...")
         try:
-            generate_step_audio(client, args.model, args.voice, step["script_text"], output_path)
+            generate_step_audio(api_key, args.model, args.voice, step["script_text"], output_path)
         except Exception as err:
             print(f"  ERROR generating audio for step {step_index}: {err}", file=sys.stderr)
             continue
 
-        actual_duration_ms = get_wav_duration_ms(output_path)
+        actual_duration_ms = get_audio_duration_ms(output_path)
         manifest.append({
             "step_index": step_index,
             "title": step["title"],

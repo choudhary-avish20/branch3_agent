@@ -1,20 +1,8 @@
 """
 knowledge_base.py
 
-Phase 7 of the pipeline (see ROADMAP.md): builds a queryable, timestamp-
-tagged representation of the FINAL video's content, for Phase 8's
-conversational agent to retrieve from and seek against.
-
 Usage:
     python knowledge_base.py <session_folder>
-Output:
-    <session_folder>/kb_index.json
-    Shape: [
-      { "step_index": int, "title": str, "content": str,
-        "final_start_ms": int, "final_end_ms": int },
-      ...
-    ]
-    ffprobe on PATH (optional, only for the sanity-check cross-reference)
 """
 
 import json
