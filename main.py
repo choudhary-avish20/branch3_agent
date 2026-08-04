@@ -1,18 +1,6 @@
-"""Unified entry point for the Demo Recorder / AI Video Pipeline.
-
-The Chrome extension (Phase 0) creates a session folder containing
-``recording.webm`` and ``event-log.json``.  This program runs the Python
-phases in the order defined by ``roadmap.md`` while keeping each phase's
-outputs in that same folder.
-
-Examples:
-    python main.py status sessions/session-123
-    python main.py run sessions/session-123
-    python main.py phase 3 sessions/session-123
-    python main.py serve sessions/session-123 --port 8000
-
-``run`` validates Phase 0, then runs Phases 1 through 7. Use ``serve`` as the final,
-long-running Phase 8 command; it exposes the player at ``/`` and the chat API.
+"""
+usage:
+    python main.py serve  <session>
 """
 
 from __future__ import annotations

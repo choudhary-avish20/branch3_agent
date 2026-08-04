@@ -4,12 +4,6 @@ render.py
 Usage:
     python render.py <session_folder> [--max-speedup FACTOR]
 
-Input:
-    <session_folder>/outline.json             (Phase 2 -- step boundaries)
-    <session_folder>/edit_decisions.json       (Phase 3 -- keep/cut spans)
-    <session_folder>/voiceover_manifest.json   (Phase 5 -- audio per step + durations)
-    <session_folder>/recording.webm
-
 """
 
 import argparse

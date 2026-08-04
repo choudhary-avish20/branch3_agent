@@ -161,6 +161,30 @@
     cursor: default;
   }
 
+  #micBtn {
+    padding: 9px 12px;
+    background: white;
+    color: var(--text);
+    border: 1px solid var(--border);
+  }
+  #micBtn:hover:not(:disabled) { background: var(--accent-light); }
+  #micBtn.listening {
+    background: #ef4444;
+    color: white;
+    border-color: #ef4444;
+    animation: pulse 1.2s ease-in-out infinite;
+  }
+  #micBtn:disabled {
+    opacity: 0.4;
+    cursor: not-allowed;
+    background: white;
+  }
+
+  @keyframes pulse {
+    0%, 100% { box-shadow: 0 0 0 0 rgba(239, 68, 68, 0.45); }
+    50% { box-shadow: 0 0 0 8px rgba(239, 68, 68, 0); }
+  }
+
   .status {
     font-size: 12px;
     color: var(--text-muted);
@@ -185,14 +209,17 @@
     <div class="chat-messages" id="messages"></div>
     <div class="chat-input-row">
       <input type="text" id="questionInput" placeholder="Ask about this video..." />
+      <button id="micBtn" title="Ask by voice">🎤</button>
       <button id="sendBtn">Ask</button>
     </div>
   </div>
 </div>
 
 <script>
-  // The FastAPI server serves this page, so API requests stay on the same
-  // origin regardless of the port selected with `main.py serve`.
+  // `chat/bot.py` serves this page and the API from the same FastAPI app.
+  // Keeping requests on the current origin means `python main.py serve ...
+  // --port <port>` works on any port (and when the app is deployed behind a
+  // proxy) without editing this file.
   const BACKEND_URL = window.location.origin;
 
   const player = document.getElementById("player");
@@ -201,6 +228,7 @@
   const statusEl = document.getElementById("status");
   const questionInput = document.getElementById("questionInput");
   const sendBtn = document.getElementById("sendBtn");
+  const micBtn = document.getElementById("micBtn");
 
   // Point the <video> element straight at the backend's /video endpoint --
   // FastAPI's FileResponse supports HTTP range requests, so scrubbing/
@@ -233,7 +261,9 @@
   async function loadChapters() {
     try {
       const res = await fetch(`${BACKEND_URL}/steps`);
+      if (!res.ok) throw new Error(`Could not load steps (${res.status})`);
       const data = await res.json();
+      if (!Array.isArray(data.steps)) throw new Error("Invalid steps response");
       chaptersEl.innerHTML = "";
       data.steps.forEach((step) => {
         const row = document.createElement("div");
@@ -300,6 +330,64 @@
   questionInput.addEventListener("keydown", (e) => {
     if (e.key === "Enter") askQuestion();
   });
+
+  // ---- Voice input (browser-native, no backend involved) -------------------
+  //
+  // Uses the Web Speech API's SpeechRecognition, built into Chrome/Edge
+  // (as the prefixed webkitSpeechRecognition). No API key, no server-side
+  // speech-to-text needed -- the browser handles it entirely locally to
+  // its own speech service. Not supported in every browser (notably
+  // Firefox/Safari have limited or no support), so we feature-detect and
+  // disable the mic button gracefully rather than let it silently fail.
+
+  const SpeechRecognitionAPI = window.SpeechRecognition || window.webkitSpeechRecognition;
+  let recognition = null;
+  let isListening = false;
+
+  if (SpeechRecognitionAPI) {
+    recognition = new SpeechRecognitionAPI();
+    recognition.continuous = false;   // stop automatically after one utterance
+    recognition.interimResults = false; // only fire onresult with the final transcript
+    recognition.lang = "en-US";
+
+    recognition.onresult = (event) => {
+      const transcript = event.results[0][0].transcript;
+      questionInput.value = transcript;
+      // Auto-send immediately, matching how voice input is normally
+      // expected to behave ("ask a question by voice" rather than "dictate
+      // text, then still have to click Ask"). If this ever feels too
+      // aggressive in practice, remove this line and let the person review
+      // the transcribed text before pressing Ask themselves.
+      askQuestion();
+    };
+
+    recognition.onerror = (event) => {
+      statusEl.textContent = `Voice input error: ${event.error}`;
+      isListening = false;
+      micBtn.classList.remove("listening");
+    };
+
+    recognition.onend = () => {
+      isListening = false;
+      micBtn.classList.remove("listening");
+    };
+
+    micBtn.addEventListener("click", () => {
+      if (isListening) {
+        recognition.stop();
+        return;
+      }
+      isListening = true;
+      micBtn.classList.add("listening");
+      statusEl.textContent = "Listening...";
+      // First use will trigger the browser's standard mic permission
+      // prompt -- nothing extra needed on our end for that.
+      recognition.start();
+    });
+  } else {
+    micBtn.disabled = true;
+    micBtn.title = "Voice input isn't supported in this browser -- try Chrome or Edge.";
+  }
 
   loadChapters();
 </script>
