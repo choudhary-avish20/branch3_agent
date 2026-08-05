@@ -23,7 +23,7 @@ load_dotenv(ROOT_DIR / ".env")
 
 
 def get_api_key() -> str:
-    api_key = os.getenv("11Labs")
+    api_key = os.getenv("11Labs") or os.getenv("ELEVENLABS_API_KEY")
     if not api_key:
         raise RuntimeError("ELEVENLABS_API_KEY is not set")
 
@@ -99,10 +99,28 @@ def main() -> None:
         sys.exit(1)
 
     steps = json.loads(script_path.read_text(encoding="utf-8"))
+    if not isinstance(steps, list) or not steps:
+        print("ERROR: voiceover_script.json must contain at least one step.", file=sys.stderr)
+        sys.exit(1)
+    seen_step_indices = set()
+    for position, step in enumerate(steps):
+        step_index = step.get("step_index") if isinstance(step, dict) else None
+        script_text = step.get("script_text") if isinstance(step, dict) else None
+        if not isinstance(step_index, int) or isinstance(step_index, bool):
+            print(f"ERROR: voiceover script entry {position} has an invalid step_index.", file=sys.stderr)
+            sys.exit(1)
+        if step_index in seen_step_indices:
+            print(f"ERROR: voiceover_script.json has duplicate step_index {step_index}.", file=sys.stderr)
+            sys.exit(1)
+        if not isinstance(script_text, str) or not script_text.strip():
+            print(f"ERROR: voiceover script entry {position} has no script_text.", file=sys.stderr)
+            sys.exit(1)
+        seen_step_indices.add(step_index)
     audio_dir.mkdir(exist_ok=True)
 
     api_key = get_api_key()
     manifest: List[dict] = []
+    failures: List[int] = []
 
     for step in steps:
         step_index = step["step_index"]
@@ -113,9 +131,15 @@ def main() -> None:
             generate_step_audio(api_key, args.model, args.voice, step["script_text"], output_path)
         except Exception as err:
             print(f"  ERROR generating audio for step {step_index}: {err}", file=sys.stderr)
+            failures.append(step_index)
             continue
 
-        actual_duration_ms = get_audio_duration_ms(output_path)
+        try:
+            actual_duration_ms = get_audio_duration_ms(output_path)
+        except RuntimeError as err:
+            print(f"  ERROR reading audio for step {step_index}: {err}", file=sys.stderr)
+            failures.append(step_index)
+            continue
         manifest.append({
             "step_index": step_index,
             "title": step["title"],
@@ -128,12 +152,19 @@ def main() -> None:
         drift_ms = actual_duration_ms - step["target_duration_hint_ms"]
         print(f"  -> {actual_duration_ms}ms generated (original kept audio was {step['target_duration_hint_ms']}ms, drift {drift_ms:+}ms)")
 
+    if failures:
+        print(
+            "ERROR: voiceover generation failed for step(s): "
+            + ", ".join(map(str, failures))
+            + ". No manifest was written, so Phase 6 cannot use a partial result.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
     with open(manifest_path, "w", encoding="utf-8") as f:
         json.dump(manifest, f, indent=2, ensure_ascii=False)
 
     print(f"\nDone. Generated {len(manifest)}/{len(steps)} step(s). Manifest written to {manifest_path}")
-    if len(manifest) < len(steps):
-        print("WARNING: some steps failed to generate -- check errors above before proceeding to Phase 6.", file=sys.stderr)
 
 
 if __name__ == "__main__":

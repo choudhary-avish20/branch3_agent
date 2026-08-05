@@ -71,6 +71,26 @@
       });
   }
 
+  // ---- Viewport calibration event (sent once per frame) --------------------
+  // Phase 6 (rendering) needs to map click coordinates (CSS px, relative to
+  // this page's viewport) onto actual video pixel coordinates. It can't do
+  // that without knowing the viewport size at recording time -- the video
+  // capture includes browser chrome the click coordinates know nothing
+  // about. Sent once, top frame only (a single browser window has one
+  // viewport size regardless of which frame within it fired this).
+
+  let viewportSent = false;
+
+  function sendViewportInfoOnce() {
+    if (viewportSent || window !== window.top) return;
+    viewportSent = true;
+    sendEvent(EVENT_TYPES.VIEWPORT, {
+      innerWidth: window.innerWidth,
+      innerHeight: window.innerHeight,
+      devicePixelRatio: window.devicePixelRatio,
+    });
+  }
+
   // ---- Ask background for current recording state on load -----------------
   // Handles the case where this frame loads *after* recording already
   // started (e.g. user opens a new tab mid-demo).
@@ -81,6 +101,7 @@
       if (state && state.isRecording) {
         isRecording = true;
         t0 = state.t0;
+        sendViewportInfoOnce();
       }
     })
     .catch(() => {});
@@ -91,6 +112,7 @@
     if (message.type === MESSAGE_TYPES.RECORDING_STARTED) {
       isRecording = true;
       t0 = message.t0;
+      sendViewportInfoOnce();
     }
     if (message.type === MESSAGE_TYPES.RECORDING_STOPPED) {
       isRecording = false;

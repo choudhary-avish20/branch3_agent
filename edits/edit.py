@@ -1,6 +1,41 @@
 """
-python edit.py <session_folder> [--model MODEL_NAME] [--min-silence-ms MS]
+edit.py
 
+Phase 3 of the pipeline (see ROADMAP.md): decides which parts of the
+recording to keep vs cut. Pure decision-making -- no video editing happens
+here (that's Phase 6).
+
+Two independent sources of cut candidates are combined:
+
+  1. RULE-BASED: dead air / silence, detected directly from the audio
+     waveform (pydub), above a configurable duration threshold.
+  2. SEMANTIC: an LLM pass over the transcript, flagging verbal restarts
+     ("wait, let me redo that"), redundant re-explanations, and false
+     starts -- things rule-based silence detection can't catch, since the
+     person may talk straight through a mistake with no pause at all.
+
+Usage:
+    export GEMINI_API_KEY=your_key_here   (only needed for --provider gemini)
+    python edit.py <session_folder> [--provider gemini|ollama] [--model MODEL_NAME] [--min-silence-ms MS]
+
+Input:
+    <session_folder>/recording.webm
+    <session_folder>/transcript.json
+    <session_folder>/outline.json
+
+Output:
+    <session_folder>/edit_decisions.json
+    Shape: [{ "start_ms": int, "end_ms": int, "action": "keep"|"cut",
+              "reason": str|null }, ...]
+    Segments are contiguous and cover the entire recording duration -- easy
+    for Phase 6 to walk through and apply directly.
+
+Requires:
+    pip install -r requirements.txt   (adds pydub, ollama; ffmpeg/ffprobe must be on PATH)
+
+PROVIDER CHOICE: see EXPERIMENTS.md Track A. Only the SEMANTIC cut
+detection uses an LLM (and thus supports --provider) -- the rule-based
+silence detection above is unaffected either way.
 """
 
 import argparse
@@ -9,16 +44,27 @@ import os
 import subprocess
 import sys
 from pathlib import Path
-from typing import List
+from typing import List, Optional
 
 from dotenv import load_dotenv
 from pydantic import BaseModel, Field
 
+ROOT_DIR = Path(__file__).resolve().parent.parent
+if str(ROOT_DIR / "chat") not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR / "chat"))
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
 
-# ---- Duration probing --------------------------------------------------------
+load_dotenv(ROOT_DIR / ".env")
 
-def get_duration_ms(video_path: Path) -> int:
-    """Uses ffprobe (ships with ffmpeg) to get the exact recording duration."""
+from llm_provider import generate_structured
+
+
+import re
+
+
+def get_duration_ms(video_path: Path, audio_path: Optional[Path] = None) -> int:
+    """Uses ffprobe / ffmpeg to get the exact recording duration, handling headerless WebM files."""
     cmd = [
         "ffprobe", "-v", "error",
         "-show_entries", "format=duration",
@@ -26,11 +72,39 @@ def get_duration_ms(video_path: Path) -> int:
         str(video_path),
     ]
     result = subprocess.run(cmd, capture_output=True, text=True)
-    if result.returncode != 0:
-        print("ERROR: ffprobe failed to read duration:", file=sys.stderr)
-        print(result.stderr, file=sys.stderr)
-        sys.exit(1)
-    return round(float(result.stdout.strip()) * 1000)
+    if result.returncode == 0:
+        val = result.stdout.strip()
+        if val and val != "N/A":
+            try:
+                return round(float(val) * 1000)
+            except ValueError:
+                pass
+
+    if audio_path and audio_path.is_file():
+        cmd = [
+            "ffprobe", "-v", "error",
+            "-show_entries", "format=duration",
+            "-of", "default=noprint_wrappers=1:nokey=1",
+            str(audio_path),
+        ]
+        result = subprocess.run(cmd, capture_output=True, text=True)
+        if result.returncode == 0:
+            val = result.stdout.strip()
+            if val and val != "N/A":
+                try:
+                    return round(float(val) * 1000)
+                except ValueError:
+                    pass
+
+    cmd = ["ffmpeg", "-i", str(video_path), "-f", "null", "-"]
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    match = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", result.stderr)
+    if match:
+        h, m, s = match.groups()
+        return round((int(h) * 3600 + int(m) * 60 + float(s)) * 1000)
+
+    print("ERROR: ffprobe/ffmpeg failed to read duration", file=sys.stderr)
+    sys.exit(1)
 
 
 def extract_audio(video_path: Path, audio_path: Path) -> None:
@@ -89,9 +163,7 @@ class SemanticCuts(BaseModel):
     cuts: List[SemanticCut]
 
 
-def detect_semantic_cuts(transcript: list, outline: dict, model_name: str) -> List[dict]:
-    from google import genai
-
+def detect_semantic_cuts(transcript: list, outline: dict, provider: str, model: str) -> List[dict]:
     transcript_lines = [
         f'[{i}] t={seg["start_ms"]}-{seg["end_ms"]}ms: "{seg["text"]}"'
         for i, seg in enumerate(transcript)
@@ -116,20 +188,7 @@ Return the exact start_ms/end_ms time range (matching the transcript above)
 for each segment worth cutting, with a short reason.
 """
 
-    client = genai.Client()
-    response = client.models.generate_content(
-        model=model_name,
-        contents=prompt,
-        config={
-            "response_mime_type": "application/json",
-            "response_schema": SemanticCuts,
-        },
-    )
-    response_text = response.text
-    if not response_text:
-        raise RuntimeError("Gemini returned an empty response while detecting semantic cuts.")
-
-    result = json.loads(response_text)
+    result = generate_structured(prompt, SemanticCuts, provider=provider, model=model)
     return [
         {"start_ms": c["start_ms"], "end_ms": c["end_ms"], "reason": c["reason"]}
         for c in result.get("cuts", [])
@@ -180,8 +239,12 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Generate edit decisions for a recorded demo session.")
     parser.add_argument("session_folder", type=str)
     parser.add_argument(
-        "--model", type=str, default="gemini-2.5-flash",
-        help="Gemini model for semantic cut detection (default: gemini-2.5-flash)",
+        "--provider", type=str, default="gemini", choices=["gemini", "ollama"],
+        help="Which LLM provider to use for semantic cut detection (default: gemini). See EXPERIMENTS.md.",
+    )
+    parser.add_argument(
+        "--model", type=str, default=None,
+        help="Model name (default depends on --provider: gemini-2.5-flash or qwen2.5:1.5b)",
     )
     parser.add_argument(
         "--min-silence-ms", type=int, default=700,
@@ -205,30 +268,26 @@ def main() -> None:
             print(f"ERROR: required file not found: {required}", file=sys.stderr)
             sys.exit(1)
 
-    load_dotenv(dotenv_path=Path(__file__).parent.parent / ".env", override=True)
-
-    api_key = os.environ.get("GEMINI_KEY") or os.environ.get("GEMINI_API_KEY")
-    if not api_key:
-        print("ERROR: GEMINI_KEY or GEMINI_API_KEY environment variable not set in .env or system env.", file=sys.stderr)
+    api_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GEMINI_KEY")
+    if args.provider == "gemini" and not api_key:
+        print("ERROR: GEMINI_API_KEY environment variable not set.", file=sys.stderr)
         sys.exit(1)
-    
-    os.environ["GEMINI_API_KEY"] = api_key
 
     transcript = json.loads(transcript_path.read_text(encoding="utf-8"))
     outline = json.loads(outline_path.read_text(encoding="utf-8"))
 
+    print("Reading recording duration...")
+    total_duration_ms = get_duration_ms(video_path)
+
     print("Extracting audio for silence detection...")
     extract_audio(video_path, audio_path)
-
-    print("Reading recording duration...")
-    total_duration_ms = get_duration_ms(audio_path)
 
     print("Detecting dead air (rule-based)...")
     silence_cuts = detect_silence_cuts(audio_path, args.min_silence_ms, args.keep_padding_ms)
     print(f"  Found {len(silence_cuts)} silence-based cut candidates.")
 
-    print(f"Detecting semantic cuts via {args.model}...")
-    semantic_cuts = detect_semantic_cuts(transcript, outline, args.model)
+    print(f"Detecting semantic cuts via {args.provider} ({args.model or '(default model)'})...")
+    semantic_cuts = detect_semantic_cuts(transcript, outline, args.provider, args.model)
     print(f"  Found {len(semantic_cuts)} semantic cut candidates.")
 
     all_cuts = silence_cuts + semantic_cuts

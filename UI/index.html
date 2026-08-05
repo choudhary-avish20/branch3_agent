@@ -268,7 +268,12 @@
       data.steps.forEach((step) => {
         const row = document.createElement("div");
         row.className = "chapter";
-        row.innerHTML = `<span>${step.title}</span><span class="chapter-time">${formatTime(step.final_start_ms)}</span>`;
+        const title = document.createElement("span");
+        title.textContent = step.title;
+        const time = document.createElement("span");
+        time.className = "chapter-time";
+        time.textContent = formatTime(step.final_start_ms);
+        row.append(title, time);
         row.addEventListener("click", () => {
           player.currentTime = step.final_start_ms / 1000;
           player.play();

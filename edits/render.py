@@ -1,9 +1,38 @@
 """
 render.py
 
+Phase 6 of the pipeline (see ROADMAP.md): assembles the final video by
+applying Phase 3's cuts, then retiming each step's kept video against
+Phase 5's voiceover audio duration, and muxing them together.
+
 Usage:
     python render.py <session_folder> [--max-speedup FACTOR]
 
+Input:
+    <session_folder>/outline.json             (Phase 2 -- step boundaries)
+    <session_folder>/edit_decisions.json       (Phase 3 -- keep/cut spans)
+    <session_folder>/voiceover_manifest.json   (Phase 5 -- audio per step + durations)
+    <session_folder>/recording.webm
+
+Output:
+    <session_folder>/render_tmp/step_<n>.mp4   (per-step rendered clips --
+                                                 kept around for debugging,
+                                                 safe to delete manually)
+    <session_folder>/final_video.mp4
+
+RETIMING POLICY (decided explicitly in ROADMAP.md Phase 6 before writing
+this -- read that section for the reasoning, this is just the mechanics):
+  - voiceover longer than video: freeze the last frame for the difference.
+  - video longer than voiceover: speed up video, capped at --max-speedup
+    (default 1.5x). If still too long after the cap, truncate the trailing
+    excess (keep the beginning).
+
+SCOPE NOTE: this version solves retiming + reassembly only. Zoom/pan/
+highlight on click coordinates (using event-log.json's boundingBox data)
+is a deliberately deferred follow-up -- see ROADMAP.md Phase 6.
+
+Requires:
+    ffmpeg on PATH
 """
 
 import argparse
@@ -12,6 +41,12 @@ import subprocess
 import sys
 from pathlib import Path
 from typing import List, Tuple
+
+
+# ---- Shared span helpers (duplicated from edit.py/script.py deliberately --
+# each pipeline script is kept self-contained/independently runnable, per
+# the project's established pattern; a shared util module is a reasonable
+# future cleanup once the duplication starts actually causing bugs) --------
 
 def get_keep_spans(edit_decisions: list) -> List[Tuple[int, int]]:
     return [(d["start_ms"], d["end_ms"]) for d in edit_decisions if d["action"] == "keep"]
@@ -29,6 +64,51 @@ def get_step_keep_subspans(step_start: int, step_end: int, keep_spans: List[Tupl
 
 def ms_to_sec(ms: int) -> float:
     return ms / 1000.0
+
+
+def validate_manifest(manifest: list, steps_by_index: dict[int, dict], session_folder: Path) -> None:
+    """Reject partial, stale, or unsafe voiceover manifests before rendering."""
+    if not isinstance(manifest, list) or not manifest:
+        raise ValueError("voiceover_manifest.json must contain at least one entry.")
+
+    expected_indices = set(steps_by_index)
+    seen_indices = set()
+    for position, entry in enumerate(manifest):
+        if not isinstance(entry, dict):
+            raise ValueError(f"Manifest entry {position} must be an object.")
+        step_index = entry.get("step_index")
+        duration = entry.get("actual_duration_ms")
+        relative_audio_path = entry.get("audio_path")
+        if not isinstance(step_index, int) or isinstance(step_index, bool):
+            raise ValueError(f"Manifest entry {position} has an invalid step_index.")
+        if step_index in seen_indices:
+            raise ValueError(f"Manifest contains duplicate step_index {step_index}.")
+        if not isinstance(duration, int) or isinstance(duration, bool) or duration <= 0:
+            raise ValueError(f"Manifest entry {position} has an invalid actual_duration_ms.")
+        if not isinstance(relative_audio_path, str) or not relative_audio_path:
+            raise ValueError(f"Manifest entry {position} has an invalid audio_path.")
+
+        audio_path = (session_folder / relative_audio_path).resolve()
+        try:
+            audio_path.relative_to(session_folder.resolve())
+        except ValueError as err:
+            raise ValueError(f"Manifest entry {position} audio_path must stay inside the session folder.") from err
+        if not audio_path.is_file():
+            raise ValueError(f"Manifest audio file is missing: {relative_audio_path}")
+        seen_indices.add(step_index)
+
+    if seen_indices != expected_indices:
+        missing = sorted(expected_indices - seen_indices)
+        extra = sorted(seen_indices - expected_indices)
+        details = []
+        if missing:
+            details.append("missing step indices " + ", ".join(map(str, missing)))
+        if extra:
+            details.append("unknown step indices " + ", ".join(map(str, extra)))
+        raise ValueError("Voiceover manifest does not match outline: " + "; ".join(details) + ".")
+
+
+# ---- Per-step filter graph construction --------------------------------------
 
 def build_step_filter(
     subspans: List[Tuple[int, int]],
@@ -55,21 +135,26 @@ def build_step_filter(
     parts.append(f"{concat_inputs}concat=n={len(subspans)}:v=1:a=0[concatv]")
 
     if audio_duration_ms >= video_duration_ms:
+        # Voiceover is longer (or equal) -- freeze the last frame for the
+        # remainder rather than leaving a video/audio length mismatch.
         freeze_sec = ms_to_sec(audio_duration_ms - video_duration_ms)
         parts.append(f"[concatv]tpad=stop_mode=clone:stop_duration={freeze_sec}[outv]")
     else:
+        # Video is longer -- speed up, capped at max_speedup.
         needed_speedup = video_duration_ms / audio_duration_ms
         applied_speedup = min(needed_speedup, max_speedup)
         parts.append(f"[concatv]setpts=PTS/{applied_speedup}[sped]")
 
         sped_duration_ms = video_duration_ms / applied_speedup
-        if sped_duration_ms > audio_duration_ms + 5: 
+        if sped_duration_ms > audio_duration_ms + 5:  # small tolerance for float rounding
+            # Even at the speedup cap, still too long -- truncate the
+            # trailing excess, keeping the beginning.
             parts.append(
                 f"[sped]trim=start=0:end={ms_to_sec(audio_duration_ms)},"
                 f"setpts=PTS-STARTPTS[outv]"
             )
         else:
-            parts.append("[sped]copy[outv]")
+            parts.append("[sped]null[outv]")
 
     return ";".join(parts)
 
@@ -103,6 +188,9 @@ def render_step(
         print(result.stderr, file=sys.stderr)
         sys.exit(1)
 
+
+# ---- Final concatenation ------------------------------------------------------
+
 def concat_step_clips(step_paths: List[Path], output_path: Path) -> None:
     filelist_path = output_path.parent / "_concat_filelist.txt"
     with open(filelist_path, "w", encoding="utf-8") as f:
@@ -123,6 +211,9 @@ def concat_step_clips(step_paths: List[Path], output_path: Path) -> None:
         sys.exit(1)
 
     filelist_path.unlink(missing_ok=True)
+
+
+# ---- Main --------------------------------------------------------------------
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Render the final edited + voiced video for a session.")
@@ -152,6 +243,11 @@ def main() -> None:
 
     keep_spans = get_keep_spans(edit_decisions)
     steps_by_index = {s_i: s for s_i, s in enumerate(outline.get("steps", []))}
+    try:
+        validate_manifest(manifest, steps_by_index, session_folder)
+    except ValueError as err:
+        print(f"ERROR: {err}", file=sys.stderr)
+        sys.exit(1)
 
     render_tmp_dir.mkdir(exist_ok=True)
     step_output_paths = []

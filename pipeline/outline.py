@@ -1,5 +1,35 @@
 """
-python outline.py <session_folder> [--model MODEL_NAME]
+outline.py
+
+Phase 2 of the pipeline (see ROADMAP.md): infers the overall objective and a
+structured, time-bounded step outline from the transcript + normalized event
+log of a recorded demo session.
+
+Usage:
+    export GEMINI_API_KEY=your_key_here   (only needed for --provider gemini)
+    python outline.py <session_folder> [--provider gemini|ollama] [--model MODEL_NAME]
+
+Input:
+    <session_folder>/transcript.json    (from transcribe.py, Phase 1)
+    <session_folder>/event-log.json     (from the Chrome extension, Phase 0)
+
+Output:
+    <session_folder>/outline.json
+    Shape: {
+      "objective": str,
+      "steps": [
+        { "title": str, "description": str, "start_ms": int, "end_ms": int,
+          "related_event_indices": [int, ...] }
+      ]
+    }
+
+Requires:
+    pip install -r requirements.txt   (installs google-genai, pydantic, ollama)
+
+PROVIDER CHOICE: see EXPERIMENTS.md Track A for the comparison methodology.
+Defaults to Gemini (`gemini-2.5-flash`); pass --provider ollama to test a
+local model instead (default `qwen2.5:1.5b`, override with --model). Both
+paths use the exact same prompt and Outline schema -- see llm_provider.py.
 """
 
 import argparse
@@ -7,12 +37,26 @@ import json
 import os
 import sys
 from pathlib import Path
-
-from dotenv import load_dotenv
 from typing import List, Optional
 
+from dotenv import load_dotenv
 from pydantic import BaseModel, Field
 
+ROOT_DIR = Path(__file__).resolve().parent.parent
+if str(ROOT_DIR / "chat") not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR / "chat"))
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+
+load_dotenv(ROOT_DIR / ".env")
+
+from llm_provider import generate_structured
+
+
+# ---- Output schema ------------------------------------------------------------
+# Passed directly to Gemini's structured-output config so the model is
+# constrained to return exactly this shape -- no manual JSON-parsing
+# fragility, no "the model added a preamble before the JSON" problem.
 
 class Step(BaseModel):
     title: str = Field(description="Short title for this step, a few words.")
@@ -35,6 +79,8 @@ class Outline(BaseModel):
     )
     steps: List[Step]
 
+
+# ---- Prompt construction --------------------------------------------------------
 
 def element_label(el: Optional[dict]) -> str:
     if not el:
@@ -115,10 +161,17 @@ def main() -> None:
         "session_folder", type=str, help="Path to the session folder"
     )
     parser.add_argument(
+        "--provider",
+        type=str,
+        default="gemini",
+        choices=["gemini", "ollama"],
+        help="Which LLM provider to use (default: gemini). See EXPERIMENTS.md.",
+    )
+    parser.add_argument(
         "--model",
         type=str,
-        default="gemini-2.5-flash",
-        help="Gemini model to use (default: gemini-2.5-flash)",
+        default=None,
+        help="Model name (default depends on --provider: gemini-2.5-flash or qwen2.5:1.5b)",
     )
     args = parser.parse_args()
 
@@ -133,23 +186,12 @@ def main() -> None:
     if not event_log_path.is_file():
         print(f"ERROR: event-log.json not found in {session_folder}", file=sys.stderr)
         sys.exit(1)
-        
-    load_dotenv(dotenv_path=Path(__file__).parent.parent / ".env", override=True)
 
-    api_key = os.environ.get("GEMINI_KEY")
-    if not api_key:
+    api_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GEMINI_KEY")
+    if args.provider == "gemini" and not api_key:
         print(
-            "ERROR: GEMINI_KEY not found. Add it to the .env file:\n"
-            "  GEMINI_KEY=your_key_here",
-            file=sys.stderr,
-        )
-        sys.exit(1)
-
-    try:
-        from google import genai
-    except ImportError:
-        print(
-            "ERROR: google-genai not installed. Run:\n  pip install -r requirements.txt",
+            "ERROR: GEMINI_API_KEY environment variable not set.\n"
+            "  export GEMINI_API_KEY=your_key_here",
             file=sys.stderr,
         )
         sys.exit(1)
@@ -159,22 +201,8 @@ def main() -> None:
 
     prompt = build_prompt(transcript, events)
 
-    client = genai.Client(api_key=api_key)
-    print(f"Calling {args.model}...")
-    response = client.models.generate_content(
-        model=args.model,
-        contents=prompt,
-        config={
-            "response_mime_type": "application/json",
-            "response_schema": Outline,
-        },
-    )
-
-    response_text = response.text
-    if not response_text:
-        raise RuntimeError("Gemini returned an empty response while generating the outline.")
-
-    outline = json.loads(response_text)
+    print(f"Calling {args.provider} ({args.model or '(default model)'})...")
+    outline = generate_structured(prompt, Outline, provider=args.provider, model=args.model)
 
     with open(outline_path, "w", encoding="utf-8") as f:
         json.dump(outline, f, indent=2, ensure_ascii=False)

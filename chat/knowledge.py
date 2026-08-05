@@ -27,6 +27,36 @@ def get_video_duration_ms(video_path: Path) -> Optional[int]:
     return round(float(result.stdout.strip()) * 1000)
 
 
+def validate_manifest(manifest: object, outline: object) -> list[dict]:
+    """Ensure the index represents exactly the rendered outline steps."""
+    if not isinstance(manifest, list):
+        raise ValueError("voiceover_manifest.json must contain a JSON list.")
+    if not isinstance(outline, dict) or not isinstance(outline.get("steps"), list):
+        raise ValueError("outline.json must contain a steps list.")
+
+    expected_indices = set(range(len(outline["steps"])))
+    seen_indices = set()
+    for position, entry in enumerate(manifest):
+        if not isinstance(entry, dict):
+            raise ValueError(f"Manifest entry {position} must be an object.")
+        step_index = entry.get("step_index")
+        duration = entry.get("actual_duration_ms")
+        script_text = entry.get("script_text")
+        if not isinstance(step_index, int) or isinstance(step_index, bool):
+            raise ValueError(f"Manifest entry {position} has an invalid step_index.")
+        if step_index in seen_indices:
+            raise ValueError(f"Manifest contains duplicate step_index {step_index}.")
+        if not isinstance(duration, int) or isinstance(duration, bool) or duration <= 0:
+            raise ValueError(f"Manifest entry {position} has an invalid actual_duration_ms.")
+        if not isinstance(script_text, str) or not script_text.strip():
+            raise ValueError(f"Manifest entry {position} has no script_text.")
+        seen_indices.add(step_index)
+
+    if seen_indices != expected_indices:
+        raise ValueError("Voiceover manifest step indices do not match outline.json.")
+    return manifest
+
+
 def main() -> None:
     if len(sys.argv) != 2:
         print("Usage: python knowledge_base.py <session_folder>", file=sys.stderr)
@@ -44,9 +74,17 @@ def main() -> None:
     if not outline_path.is_file():
         print(f"ERROR: outline.json not found in {session_folder}", file=sys.stderr)
         sys.exit(1)
+    if not final_video_path.is_file():
+        print(f"ERROR: final_video.mp4 not found in {session_folder}", file=sys.stderr)
+        sys.exit(1)
 
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     outline = json.loads(outline_path.read_text(encoding="utf-8"))
+    try:
+        manifest = validate_manifest(manifest, outline)
+    except ValueError as err:
+        print(f"ERROR: {err}", file=sys.stderr)
+        sys.exit(1)
     outline_steps_by_index = {i: s for i, s in enumerate(outline.get("steps", []))}
 
     kb_entries = []

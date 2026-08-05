@@ -29,6 +29,9 @@
     NAVIGATION: "navigation", // full page load or SPA route change
     SCROLL: "scroll",
     FOCUS: "focus",
+    VIEWPORT: "viewport", // page viewport dimensions, sent once -- used
+    // to calibrate click coordinates against the
+    // recorded video's pixel dimensions in Phase 6
     RECORDING_STARTED: "recording_started",
     RECORDING_STOPPED: "recording_stopped",
     RECORDING_PAUSED: "recording_paused",

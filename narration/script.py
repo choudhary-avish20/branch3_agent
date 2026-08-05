@@ -1,6 +1,43 @@
 """
-python script.py <session_folder> [--model MODEL_NAME]
+script.py
 
+Phase 4 of the pipeline (see ROADMAP.md): rewrites the KEPT narration into a
+cleaner, more concise script per step, ready to be voiced in Phase 5.
+
+Usage:
+    export GEMINI_API_KEY=your_key_here   (only needed for --provider gemini)
+    python script.py <session_folder> [--provider gemini|ollama] [--model MODEL_NAME]
+
+Input:
+    <session_folder>/outline.json           (Phase 2 -- step boundaries)
+    <session_folder>/edit_decisions.json    (Phase 3 -- keep/cut spans)
+    <session_folder>/transcript.json        (Phase 1 -- original narration)
+
+Output:
+    <session_folder>/voiceover_script.json
+    Shape: [
+      { "step_index": int, "title": str, "script_text": str,
+        "target_duration_hint_ms": int, "had_original_narration": bool },
+      ...
+    ]
+
+HOW STEP NARRATION IS ASSEMBLED: for each step in outline.json, we collect
+the transcript segments that (a) fall within that step's time range AND
+(b) overlap a "keep" span from edit_decisions.json -- i.e. exactly the
+narration that survived Phase 3's cuts. If a step has no surviving
+narration at all (e.g. a pure-clicking step with no talking), we tell the
+LLM so explicitly and ask it to write a brief, natural description instead,
+based on the step's title/description from the outline -- otherwise that
+step would end up silent in the final voiceover, which isn't the goal.
+
+target_duration_hint_ms is OUR calculation (total kept duration overlapping
+the step), not something we trust the LLM to report -- it's a rough pacing
+signal for Phase 5/6, not a hard constraint enforced here.
+
+Requires:
+    pip install -r requirements.txt   (google-genai, pydantic, ollama)
+
+PROVIDER CHOICE: see EXPERIMENTS.md Track A. Same prompt/schema either way.
 """
 
 import argparse
@@ -13,9 +50,15 @@ from typing import List
 from dotenv import load_dotenv
 from pydantic import BaseModel, Field
 
-
 ROOT_DIR = Path(__file__).resolve().parent.parent
+if str(ROOT_DIR / "chat") not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR / "chat"))
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+
 load_dotenv(ROOT_DIR / ".env")
+
+from llm_provider import generate_structured
 
 
 # ---- LLM output schema -------------------------------------------------------
@@ -108,25 +151,9 @@ STEPS:
 """
 
 
-def rewrite_scripts(steps_with_narration: List[dict], model_name: str, api_key: str) -> dict:
-    from google import genai
-
+def rewrite_scripts(steps_with_narration: List[dict], provider: str, model: str) -> dict:
     prompt = build_prompt(steps_with_narration)
-
-    client = genai.Client(api_key=api_key)
-    response = client.models.generate_content(
-        model=model_name,
-        contents=prompt,
-        config={
-            "response_mime_type": "application/json",
-            "response_schema": RewrittenScript,
-        },
-    )
-    response_text = response.text
-    if not response_text:
-        raise RuntimeError("Gemini returned an empty response while rewriting the script.")
-
-    result = json.loads(response_text)
+    result = generate_structured(prompt, RewrittenScript, provider=provider, model=model)
     return {s["step_index"]: s["script_text"] for s in result.get("steps", [])}
 
 
@@ -136,8 +163,12 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Rewrite narration into a voiceover script per step.")
     parser.add_argument("session_folder", type=str)
     parser.add_argument(
-        "--model", type=str, default="gemini-2.5-flash",
-        help="Gemini model to use (default: gemini-2.5-flash)",
+        "--provider", type=str, default="gemini", choices=["gemini", "ollama"],
+        help="Which LLM provider to use (default: gemini). See EXPERIMENTS.md.",
+    )
+    parser.add_argument(
+        "--model", type=str, default=None,
+        help="Model name (default depends on --provider: gemini-2.5-flash or qwen2.5:1.5b)",
     )
     args = parser.parse_args()
 
@@ -152,15 +183,9 @@ def main() -> None:
             print(f"ERROR: {path.name} not found in {session_folder}", file=sys.stderr)
             sys.exit(1)
 
-    # Earlier stages accept GEMINI_KEY, while Gemini's SDK convention is
-    # GEMINI_API_KEY. Supporting both keeps the pipeline configuration
-    # consistent and lets the client receive the resolved key explicitly.
     api_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GEMINI_KEY")
-    if not api_key:
-        print(
-            "ERROR: GEMINI_API_KEY or GEMINI_KEY environment variable not set.",
-            file=sys.stderr,
-        )
+    if args.provider == "gemini" and not api_key:
+        print("ERROR: GEMINI_API_KEY environment variable not set.", file=sys.stderr)
         sys.exit(1)
 
     outline = json.loads(outline_path.read_text(encoding="utf-8"))
@@ -185,8 +210,8 @@ def main() -> None:
             ),
         })
 
-    print(f"Rewriting scripts for {len(steps_with_narration)} step(s) via {args.model}...")
-    rewritten_by_index = rewrite_scripts(steps_with_narration, args.model, api_key)
+    print(f"Rewriting scripts for {len(steps_with_narration)} step(s) via {args.provider} ({args.model or '(default model)'})...")
+    rewritten_by_index = rewrite_scripts(steps_with_narration, args.provider, args.model)
 
     output = []
     for s in steps_with_narration:
