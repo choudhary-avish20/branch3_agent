@@ -58,7 +58,7 @@ if str(ROOT_DIR) not in sys.path:
 
 load_dotenv(ROOT_DIR / ".env")
 
-from llm_provider import generate_structured
+from chat.llm_provider import generate_structured
 
 
 # ---- LLM output schema -------------------------------------------------------

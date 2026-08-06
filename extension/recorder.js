@@ -40,6 +40,7 @@ let recordedChunks = [];
 let combinedStream = null;
 let audioContext = null;
 let currentSessionId = null;
+let recordingStartedAt = null;
 
 function generateSessionId() {
   // Time-prefixed so sessions sort chronologically in the downloads folder,
@@ -145,6 +146,7 @@ async function beginCapture(streamId) {
   mediaRecorder.start(1000);
 
   const t0 = Date.now();
+  recordingStartedAt = t0;
 
   // Tell background.js recording has begun (for content-script coordination
   // and event-log buffering) -- it does NOT touch media APIs itself.
@@ -200,6 +202,137 @@ function pickSupportedMimeType() {
   return candidates.find((type) => MediaRecorder.isTypeSupported(type)) || "";
 }
 
+// ---- WebM duration metadata -------------------------------------------------
+//
+// Chrome's MediaRecorder commonly writes a valid, playable WebM with an
+// unknown segment duration. Browsers can still play it, but ffprobe cannot
+// reliably report its length later, which the Python editing pipeline needs.
+// Add the standard EBML Info/Duration field before saving. This changes only
+// container metadata -- it does not re-encode or otherwise alter the captured
+// audio/video bytes.
+
+const WEBM_IDS = {
+  segment: [0x18, 0x53, 0x80, 0x67],
+  info: [0x15, 0x49, 0xa9, 0x66],
+  timecodeScale: [0x2a, 0xd7, 0xb1],
+  duration: [0x44, 0x89],
+};
+
+function sameBytes(bytes, offset, expected) {
+  return expected.every((value, i) => bytes[offset + i] === value);
+}
+
+function readVint(bytes, offset) {
+  const first = bytes[offset];
+  if (first === undefined || first === 0) return null;
+
+  let length = 1;
+  let mask = 0x80;
+  while ((first & mask) === 0 && length <= 8) {
+    mask >>= 1;
+    length += 1;
+  }
+  if (length > 8 || offset + length > bytes.length) return null;
+
+  let value = first & (mask - 1);
+  for (let i = 1; i < length; i += 1) value = value * 256 + bytes[offset + i];
+  const unknownValue = 2 ** (7 * length) - 1;
+  return { length, value, unknown: value === unknownValue };
+}
+
+function writeVint(bytes, offset, value, length) {
+  // We only alter an existing size field, so its encoded length is preserved.
+  if (value >= 2 ** (7 * length) - 1) return false;
+  for (let i = length - 1; i >= 0; i -= 1) {
+    bytes[offset + i] = value & 0xff;
+    value = Math.floor(value / 256);
+  }
+  bytes[offset] |= 1 << (8 - length);
+  return true;
+}
+
+function readUnsigned(bytes, offset, length) {
+  let value = 0;
+  for (let i = 0; i < length; i += 1) value = value * 256 + bytes[offset + i];
+  return value;
+}
+
+async function addDurationMetadata(blob, durationMs) {
+  const bytes = new Uint8Array(await blob.arrayBuffer());
+  let segmentStart = -1;
+  let segmentEnd = bytes.length;
+
+  // Locate the Segment among the top-level EBML elements.
+  for (let cursor = 0; cursor < bytes.length;) {
+    const idLength = readVint(bytes, cursor);
+    if (!idLength) return blob;
+    const idEnd = cursor + idLength.length;
+    const size = readVint(bytes, idEnd);
+    if (!size) return blob;
+    const payloadStart = idEnd + size.length;
+    if (sameBytes(bytes, cursor, WEBM_IDS.segment)) {
+      segmentStart = payloadStart;
+      if (!size.unknown) segmentEnd = payloadStart + size.value;
+      break;
+    }
+    if (size.unknown) return blob;
+    cursor = payloadStart + size.value;
+  }
+  if (segmentStart < 0 || segmentEnd > bytes.length) return blob;
+
+  // Locate Info and its TimecodeScale (WebM's default is 1,000,000 ns).
+  let info = null;
+  for (let cursor = segmentStart; cursor < segmentEnd;) {
+    const id = readVint(bytes, cursor);
+    if (!id) return blob;
+    const idEnd = cursor + id.length;
+    const size = readVint(bytes, idEnd);
+    if (!size || size.unknown) return blob;
+    const payloadStart = idEnd + size.length;
+    const payloadEnd = payloadStart + size.value;
+    if (payloadEnd > segmentEnd) return blob;
+    if (sameBytes(bytes, cursor, WEBM_IDS.info)) {
+      info = { sizeOffset: idEnd, sizeLength: size.length, payloadStart, payloadEnd, size: size.value };
+      break;
+    }
+    cursor = payloadEnd;
+  }
+  if (!info) return blob;
+
+  let timecodeScale = 1000000;
+  for (let cursor = info.payloadStart; cursor < info.payloadEnd;) {
+    const id = readVint(bytes, cursor);
+    if (!id) return blob;
+    const idEnd = cursor + id.length;
+    const size = readVint(bytes, idEnd);
+    if (!size || size.unknown) return blob;
+    const payloadStart = idEnd + size.length;
+    const payloadEnd = payloadStart + size.value;
+    if (payloadEnd > info.payloadEnd) return blob;
+    if (sameBytes(bytes, cursor, WEBM_IDS.timecodeScale)) {
+      timecodeScale = readUnsigned(bytes, payloadStart, size.value);
+    }
+    cursor = payloadEnd;
+  }
+  if (!Number.isFinite(timecodeScale) || timecodeScale <= 0) return blob;
+
+  // Duration is a Float64 in Segment timecode units. An 11-byte addition
+  // (ID + EBML size + Float64) fits the usual one-byte Info-size field; if a
+  // recording uses an unusual layout where it does not, retain the original.
+  const durationElement = new Uint8Array(11);
+  durationElement.set(WEBM_IDS.duration, 0);
+  durationElement[2] = 0x88; // EBML VINT: payload length 8
+  new DataView(durationElement.buffer).setFloat64(3, (durationMs * 1000000) / timecodeScale, false);
+  if (info.payloadEnd - info.payloadStart + durationElement.length >= 2 ** (7 * info.sizeLength) - 1) return blob;
+
+  const output = new Uint8Array(bytes.length + durationElement.length);
+  output.set(bytes.subarray(0, info.payloadEnd));
+  output.set(durationElement, info.payloadEnd);
+  output.set(bytes.subarray(info.payloadEnd), info.payloadEnd + durationElement.length);
+  if (!writeVint(output, info.sizeOffset, info.size + durationElement.length, info.sizeLength)) return blob;
+  return new Blob([output], { type: blob.type });
+}
+
 function cleanupStreams() {
   if (combinedStream) {
     combinedStream.getTracks().forEach((t) => t.stop());
@@ -226,7 +359,18 @@ stopBtn.addEventListener("click", () => {
 });
 
 async function handleRecordingStopped() {
-  const blob = new Blob(recordedChunks, { type: "video/webm" });
+  const rawBlob = new Blob(recordedChunks, { type: "video/webm" });
+  const elapsedMs = recordingStartedAt ? Date.now() - recordingStartedAt : 0;
+  let blob = rawBlob;
+  if (elapsedMs > 0) {
+    try {
+      blob = await addDurationMetadata(rawBlob, elapsedMs);
+    } catch (err) {
+      // A recording should never be lost just because metadata enrichment
+      // failed; preserve the established download behavior as the fallback.
+      console.warn("[recorder] Could not add WebM duration metadata:", err);
+    }
+  }
   const url = URL.createObjectURL(blob);
 
   const filename = `sessions/${currentSessionId}/recording.webm`;
@@ -240,6 +384,7 @@ async function handleRecordingStopped() {
   }
 
   cleanupStreams();
+  recordingStartedAt = null;
   finishStop();
 }
 

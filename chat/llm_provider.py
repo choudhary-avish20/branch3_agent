@@ -22,24 +22,41 @@ Requires:
     Ollama running locally (`ollama serve`, usually auto-started by the
     Ollama app) with the target model pulled, e.g.:
         ollama pull qwen2.5:1.5b
-        ollama pull qwen2.5-coder:8b
+        ollama pull qwen2.5-coder:7b
 """
 
 import json
 import os
-from pathlib import Path
 from typing import Optional, Type
 
-from dotenv import load_dotenv
 from pydantic import BaseModel
-
-ROOT_DIR = Path(__file__).resolve().parent.parent
-load_dotenv(ROOT_DIR / ".env")
 
 DEFAULT_MODELS = {
     "gemini": "gemini-2.5-flash",
-    "ollama": "qwen2.5:1.5b",
+    "ollama": "phi4-mini:latest",
 }
+
+# Cached at module level so exactly ONE genai.Client() exists per process,
+# reused across every call. Creating a fresh client per call caused
+# "Cannot send a request, as the client has been closed" on the second
+# request onward in chat_agent.py -- some versions of the google-genai SDK
+# share an underlying connection pool/transport across Client() instances,
+# and garbage-collecting the first client closed that shared resource out
+# from under the next one. This bit both one-shot scripts (harmless there,
+# since they only ever call it once) and the long-running FastAPI server
+# (where it broke every request after the first) -- reuse fixes both.
+_gemini_client = None
+_gemini_client_key = None
+
+
+def _get_gemini_client():
+    global _gemini_client, _gemini_client_key
+    key = os.getenv("GEMINI_API_KEY") or os.getenv("GEMINI_KEY")
+    if _gemini_client is None or _gemini_client_key != key:
+        from google import genai
+        _gemini_client = genai.Client(api_key=key) if key else genai.Client()
+        _gemini_client_key = key
+    return _gemini_client
 
 
 def generate_structured(
@@ -67,19 +84,35 @@ def generate_structured(
 
 
 def _call_gemini(prompt: str, schema: Type[BaseModel], model: str) -> dict:
-    from google import genai
-
-    api_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GEMINI_KEY")
-    client = genai.Client(api_key=api_key) if api_key else genai.Client()
-    response = client.models.generate_content(
-        model=model,
-        contents=prompt,
-        config={
-            "response_mime_type": "application/json",
-            "response_schema": schema,
-        },
-    )
-    return json.loads(response.text)
+    client = _get_gemini_client()
+    try:
+        response = client.models.generate_content(
+            model=model,
+            contents=prompt,
+            config={
+                "response_mime_type": "application/json",
+                "response_schema": schema,
+            },
+        )
+    except RuntimeError as err:
+        if "client has been closed" not in str(err):
+            raise
+        global _gemini_client, _gemini_client_key
+        _gemini_client = None
+        _gemini_client_key = None
+        client = _get_gemini_client()
+        response = client.models.generate_content(
+            model=model,
+            contents=prompt,
+            config={
+                "response_mime_type": "application/json",
+                "response_schema": schema,
+            },
+        )
+    text = response.text
+    if text is None:
+        raise RuntimeError("Gemini returned no response text")
+    return json.loads(text)
 
 
 def _call_ollama(prompt: str, schema: Type[BaseModel], model: str) -> dict:
