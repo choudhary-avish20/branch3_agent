@@ -6,3 +6,4 @@ sessions/
 .env
 node_modules/
 *.pyc
+__init__.py
