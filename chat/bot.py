@@ -5,8 +5,10 @@ answers questions about a recorded session's final video, returning both an
 answer and a timestamp to seek to.
 
 Usage:
-    export GEMINI_API_KEY=your_key_here
-    python chat/bot.py <session_folder> [--port PORT]
+    ollama serve                          # local model runtime
+    ollama pull phi4-mini                 # answer generation (this phase)
+    ollama pull embeddinggemma            # already required by Phase 7's knowledge.py
+    python chat/bot.py <session_folder> [--port PORT] [--top-k N] [--ollama-url URL]
 
 Then:
     POST http://localhost:8000/ask
@@ -14,13 +16,15 @@ Then:
     ->
     { "answer": "...", "seek_to_ms": int, "matched_step_index": int|null }
 Requires:
-    pip install -r requirements.txt   (fastapi, uvicorn, google-genai, pydantic)
+    pip install -r requirements.txt   (fastapi, uvicorn, pydantic, numpy -- no API client needed, fully local)
 """
 
 import argparse
 import json
 import os
 import sys
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Any, Optional
 
@@ -30,6 +34,41 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from dotenv import load_dotenv
 import uvicorn
+
+from retrieve import retrieve, DEFAULT_OLLAMA_URL
+
+MODEL_NAME = "phi4-mini"  # local via Ollama -- replaces Gemini entirely for Phase 8
+
+
+def _ollama_chat(ollama_url: str, model: str, prompt: str, schema: dict) -> str:
+    """POST to Ollama's /api/chat with a JSON schema in `format`, same
+    structured-output mechanism used for embeddings in retrieve.py, just
+    against the chat endpoint instead of /api/embed."""
+    payload = json.dumps({
+        "model": model,
+        "messages": [{"role": "user", "content": prompt}],
+        "format": schema,
+        "stream": False,
+        "options": {"temperature": 0},  # deterministic -- this is a grounded Q&A task, not creative generation
+    }).encode("utf-8")
+    request = urllib.request.Request(
+        f"{ollama_url.rstrip('/')}/api/chat", data=payload,
+        headers={"Content-Type": "application/json"}, method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=60) as response:
+            result = json.loads(response.read().decode("utf-8"))
+    except urllib.error.URLError as error:
+        raise RuntimeError(
+            f"Could not reach Ollama for chat. Is `ollama serve` running and "
+            f"`ollama pull {model}` done? ({error.reason})"
+        ) from error
+
+    content = result.get("message", {}).get("content")
+    if not content:
+        raise RuntimeError("Ollama returned an empty chat response.")
+    return content
+
 
 class AskRequest(BaseModel):
     question: str = Field(min_length=1, max_length=4_000)
@@ -72,9 +111,9 @@ app.add_middleware(
 )
 
 kb_entries: list[dict[str, Any]] = []
-genai_client = None
-MODEL_NAME = "gemini-2.5-flash"
 session_folder_path: Optional[Path] = None
+ollama_url: str = DEFAULT_OLLAMA_URL
+retrieval_top_k: int = 5
 
 
 def build_prompt(question: str, entries: list[dict[str, Any]]) -> str:
@@ -105,28 +144,30 @@ knowledge) and set covered_by_video to false.
 """
 
 
-def parse_agent_answer(response: Any) -> AgentAnswer:
-    """Extract and validate the structured response returned by Gemini."""
-    parsed = getattr(response, "parsed", None)
-    if isinstance(parsed, AgentAnswer):
-        return parsed
-
+def parse_agent_answer(content: str) -> AgentAnswer:
+    """Validate the JSON string returned by the local model against the schema."""
     try:
-        raw_answer = parsed if parsed is not None else json.loads(response.text)
-        return AgentAnswer.model_validate(raw_answer)
-    except (AttributeError, TypeError, ValueError, json.JSONDecodeError) as error:
+        return AgentAnswer.model_validate_json(content)
+    except (TypeError, ValueError) as error:
         raise ValueError("The model returned an invalid structured answer.") from error
 
 
 def load_kb_entries(kb_path: Path) -> list[dict[str, Any]]:
-    """Load the Phase 7 index and reject malformed entries before serving."""
+    """Load the Phase 7 index and reject malformed entries before serving.
+
+    kb_index.json (written by knowledge.py) is an object: {"embedding_model": ..., "chunks": [...]}.
+    """
     try:
-        entries = json.loads(kb_path.read_text(encoding="utf-8"))
+        data = json.loads(kb_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as error:
         raise ValueError(f"Could not read valid JSON from {kb_path}") from error
 
+    if not isinstance(data, dict) or "chunks" not in data:
+        raise ValueError("kb_index.json must be an object with a 'chunks' list (as written by knowledge.py).")
+
+    entries = data["chunks"]
     if not isinstance(entries, list):
-        raise ValueError("kb_index.json must contain a JSON list.")
+        raise ValueError("kb_index.json's 'chunks' field must be a JSON list.")
 
     required_fields = {
         "step_index": int,
@@ -152,25 +193,29 @@ def load_kb_entries(kb_path: Path) -> list[dict[str, Any]]:
 def ask(request: AskRequest) -> AskResponse:
     if not kb_entries:
         raise HTTPException(status_code=500, detail="Knowledge base is empty -- did Phase 7 run successfully?")
-    if genai_client is None:
-        raise HTTPException(status_code=503, detail="Chat model is not initialized")
 
-    prompt = build_prompt(request.question, kb_entries)
+    if session_folder_path is None:
+        raise HTTPException(status_code=500, detail="Server not initialized with a session folder.")
 
     try:
-        response = genai_client.models.generate_content(
-            model=MODEL_NAME,
-            contents=prompt,
-            config={
-                "response_mime_type": "application/json",
-                "response_schema": AgentAnswer,
-            },
+        retrieved_chunks = retrieve(
+            request.question, session_folder_path, top_k=retrieval_top_k, ollama_url=ollama_url
         )
-        result = parse_agent_answer(response)
+    except RuntimeError as error:
+        # Most likely cause: Ollama isn't running. Fail loudly rather than
+        # silently falling back to stuffing the whole KB in -- that would
+        # quietly reintroduce the cost/quality problem this was built to fix.
+        raise HTTPException(status_code=502, detail=f"Retrieval failed: {error}") from error
+
+    prompt = build_prompt(request.question, retrieved_chunks)
+
+    try:
+        content = _ollama_chat(ollama_url, MODEL_NAME, prompt, AgentAnswer.model_json_schema())
+        result = parse_agent_answer(content)
     except ValueError as error:
         raise HTTPException(status_code=502, detail=str(error)) from error
-    except Exception as error:
-        raise HTTPException(status_code=502, detail="Chat model request failed") from error
+    except RuntimeError as error:
+        raise HTTPException(status_code=502, detail=str(error)) from error
 
     if not result.covered_by_video or result.matched_step_index is None:
         # Not covered by the video -- no meaningful seek target exists.
@@ -179,7 +224,11 @@ def ask(request: AskRequest) -> AskResponse:
         return AskResponse(answer=result.answer, seek_to_ms=0, matched_step_index=None)
 
     matched_index = result.matched_step_index
-    matched_entry = next((e for e in kb_entries if e["step_index"] == matched_index), None)
+    # Prefer the retrieved chunk (finer-grained, exactly what the model saw)
+    # over the first same-step_index entry in the full index.
+    matched_entry = next((c for c in retrieved_chunks if c["step_index"] == matched_index), None)
+    if matched_entry is None:
+        matched_entry = next((e for e in kb_entries if e["step_index"] == matched_index), None)
     if matched_entry is None:
         return AskResponse(answer=result.answer, seek_to_ms=0, matched_step_index=None)
 
@@ -228,35 +277,46 @@ def get_steps():
 
 
 def main() -> None:
-    global kb_entries, genai_client, session_folder_path
+    global kb_entries, session_folder_path, ollama_url, retrieval_top_k
 
     parser = argparse.ArgumentParser(description="Run the chat agent server for a recorded session.")
     parser.add_argument("session_folder", type=str)
     parser.add_argument("--port", type=int, default=8000)
+    parser.add_argument("--top-k", type=int, default=5, help="Number of chunks to retrieve per question")
+    parser.add_argument("--ollama-url", default=DEFAULT_OLLAMA_URL)
     args = parser.parse_args()
 
+    retrieval_top_k = args.top_k
+    ollama_url = args.ollama_url
     session_folder_path = Path(args.session_folder)
     kb_path = session_folder_path / "kb_index.json"
+    kb_db_path = session_folder_path / "kb.sqlite3"
 
     if not kb_path.is_file():
         print(f"ERROR: kb_index.json not found in {session_folder_path}", file=sys.stderr)
         sys.exit(1)
-
-    api_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GEMINI_KEY")
-    if not api_key:
-        print("ERROR: GEMINI_API_KEY or GEMINI_KEY environment variable not set.", file=sys.stderr)
+    if not kb_db_path.is_file():
+        print(f"ERROR: kb.sqlite3 not found in {session_folder_path} -- needed for retrieval at query time", file=sys.stderr)
         sys.exit(1)
 
-    from google import genai
     try:
         kb_entries = load_kb_entries(kb_path)
     except ValueError as error:
         print(f"ERROR: {error}", file=sys.stderr)
         sys.exit(1)
 
-    genai_client = genai.Client(api_key=api_key)
+    try:
+        urllib.request.urlopen(f"{ollama_url.rstrip('/')}/api/tags", timeout=5)
+    except urllib.error.URLError:
+        print(
+            f"ERROR: could not reach Ollama at {ollama_url}. Start it with `ollama serve`, "
+            f"and make sure `ollama pull {MODEL_NAME}` has been run.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
 
     print(f"Loaded {len(kb_entries)} step(s) from {kb_path}")
+    print(f"Using local model '{MODEL_NAME}' via Ollama at {ollama_url}")
     print(f"Open the player at http://localhost:{args.port}/")
     uvicorn.run(app, host="0.0.0.0", port=args.port)
 
