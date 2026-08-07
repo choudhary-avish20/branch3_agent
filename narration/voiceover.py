@@ -1,91 +1,88 @@
 """
 voiceover.py
 
+Generates voiceover audio for each step in voiceover_script.json using
+Kokoro TTS (local, no API key needed -- replaces ElevenLabs).
+
 Usage:
-    export ELEVENLABS_API_KEY=your_key_here
-    python voiceover.py <session_folder> [--voice VOICE_ID] [--model MODEL_NAME]
+    python voiceover.py <session_folder> [--voice VOICE] [--speed SPEED] [--lang-code CODE]
+
+Reads:  voiceover_script.json
+Writes: audio files to voiceover_audio/step_<index>.mp3
+Writes: voiceover_manifest.json (same schema Phase 6/7 already expect --
+        step_index, title, script_text, target_duration_hint_ms,
+        actual_duration_ms, audio_path)
 """
 
 import argparse
 import json
-import os
-import subprocess
 import sys
-import urllib.error
-import urllib.request
 from pathlib import Path
 from typing import List
 
-from dotenv import load_dotenv
+import numpy as np
+import soundfile as sf
+from pydub import AudioSegment
 
-ROOT_DIR = Path(__file__).resolve().parent.parent
-load_dotenv(ROOT_DIR / ".env")
+DEFAULT_VOICE = "af_heart"      # try af_bella, af_nicole, am_adam, am_michael, bf_emma, etc.
+DEFAULT_SPEED = 1.0
+DEFAULT_LANG_CODE = "a"         # 'a' = American English, 'b' = British English
+KOKORO_SAMPLE_RATE = 24000      # Kokoro's native output sample rate
 
-
-def get_api_key() -> str:
-    api_key = os.getenv("11Labs")
-    if not api_key:
-        raise RuntimeError("ELEVENLABS_API_KEY is not set")
-
-    return api_key
+_pipeline = None  # lazily initialized -- loading the model is expensive; only pay for it if we actually run
 
 
-def get_audio_duration_ms(filename: Path) -> int:
-    """Return an encoded audio file's duration using ffprobe (bundled with ffmpeg)."""
-    result = subprocess.run(
-        [
-            "ffprobe", "-v", "error", "-show_entries", "format=duration",
-            "-of", "default=noprint_wrappers=1:nokey=1", str(filename),
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if result.returncode != 0:
-        raise RuntimeError(f"ffprobe could not read {filename.name}: {result.stderr.strip()}")
+def get_pipeline(lang_code: str):
+    global _pipeline
+    if _pipeline is None:
+        from kokoro import KPipeline
+        print(f"Loading Kokoro pipeline (lang_code='{lang_code}')...")
+        _pipeline = KPipeline(lang_code=lang_code)
+    return _pipeline
+
+
+def generate_audio_for_text(pipeline, text: str, voice: str, speed: float) -> np.ndarray:
+    """Runs Kokoro on a single script_text string, returns concatenated float32 PCM audio."""
+    generator = pipeline(text, voice=voice, speed=speed)
+    chunks = [audio for _, _, audio in generator]
+    if not chunks:
+        raise RuntimeError(f"No audio generated for text: {text!r}")
+    return np.concatenate(chunks)
+
+
+def save_as_mp3(audio_array: np.ndarray, sample_rate: int, output_path: Path) -> int:
+    """Writes a numpy audio array to disk as mp3 (via a temp wav), returns duration in ms."""
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    temp_wav = output_path.with_name(output_path.stem + "_temp.wav")
+    sf.write(str(temp_wav), audio_array, sample_rate)
     try:
-        return round(float(result.stdout.strip()) * 1000)
-    except ValueError as err:
-        raise RuntimeError(f"ffprobe returned no duration for {filename.name}") from err
+        audio_segment = AudioSegment.from_wav(str(temp_wav))
+        audio_segment.export(str(output_path), format="mp3", bitrate="192k")
+    finally:
+        temp_wav.unlink(missing_ok=True)
+    return len(audio_segment)  # duration in ms
 
 
-def generate_step_audio(api_key: str, model_name: str, voice_id: str, script_text: str, output_path: Path) -> None:
-    """Create an MP3 with ElevenLabs' Create speech endpoint."""
-    request_body = json.dumps({"text": script_text, "model_id": model_name}).encode("utf-8")
-    request = urllib.request.Request(
-        f"https://api.elevenlabs.io/v1/text-to-speech/{voice_id}?output_format=mp3_44100_128",
-        data=request_body,
-        headers={
-            "xi-api-key": api_key,
-            "Content-Type": "application/json",
-            "Accept": "audio/mpeg",
-        },
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(request, timeout=120) as response:
-            audio_data = response.read()
-    except urllib.error.HTTPError as err:
-        detail = err.read().decode("utf-8", errors="replace").strip()
-        raise RuntimeError(f"ElevenLabs returned HTTP {err.code}: {detail}") from err
-    except urllib.error.URLError as err:
-        raise RuntimeError(f"Could not reach ElevenLabs: {err.reason}") from err
-
-    if not audio_data:
-        raise RuntimeError("ElevenLabs returned an empty audio response")
-    output_path.write_bytes(audio_data)
+def generate_step_audio(pipeline, voice: str, speed: float, script_text: str, output_path: Path) -> int:
+    """Generate + save one step's voiceover, returns actual duration in ms."""
+    audio_array = generate_audio_for_text(pipeline, script_text, voice, speed)
+    return save_as_mp3(audio_array, KOKORO_SAMPLE_RATE, output_path)
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Generate voiceover audio for a session's script.")
+    parser = argparse.ArgumentParser(description="Generate local voiceover audio for a session's script (Kokoro TTS).")
     parser.add_argument("session_folder", type=str)
     parser.add_argument(
-        "--model", type=str, default="eleven_multilingual_v2",
-        help="ElevenLabs TTS model (default: eleven_multilingual_v2)",
+        "--voice", type=str, default=DEFAULT_VOICE,
+        help=f"Kokoro voice (default: {DEFAULT_VOICE}; try af_bella, af_nicole, am_adam, am_michael, bf_emma, etc.)",
     )
     parser.add_argument(
-        "--voice", type=str, default="JBFqnCBsd6RMkjVDRZzb",
-        help="ElevenLabs voice ID (default: JBFqnCBsd6RMkjVDRZzb)",
+        "--speed", type=float, default=DEFAULT_SPEED,
+        help=f"Speech speed multiplier -- adjust to better match target_duration_hint_ms (default: {DEFAULT_SPEED})",
+    )
+    parser.add_argument(
+        "--lang-code", type=str, default=DEFAULT_LANG_CODE,
+        help=f"Kokoro language code (default: '{DEFAULT_LANG_CODE}' = American English; 'b' = British English)",
     )
     args = parser.parse_args()
 
@@ -101,7 +98,7 @@ def main() -> None:
     steps = json.loads(script_path.read_text(encoding="utf-8"))
     audio_dir.mkdir(exist_ok=True)
 
-    api_key = get_api_key()
+    pipeline = get_pipeline(args.lang_code)
     manifest: List[dict] = []
 
     for step in steps:
@@ -110,12 +107,13 @@ def main() -> None:
 
         print(f"Generating audio for step {step_index} ('{step['title']}')...")
         try:
-            generate_step_audio(api_key, args.model, args.voice, step["script_text"], output_path)
+            actual_duration_ms = generate_step_audio(
+                pipeline, args.voice, args.speed, step["script_text"], output_path
+            )
         except Exception as err:
             print(f"  ERROR generating audio for step {step_index}: {err}", file=sys.stderr)
             continue
 
-        actual_duration_ms = get_audio_duration_ms(output_path)
         manifest.append({
             "step_index": step_index,
             "title": step["title"],
@@ -126,7 +124,10 @@ def main() -> None:
         })
 
         drift_ms = actual_duration_ms - step["target_duration_hint_ms"]
-        print(f"  -> {actual_duration_ms}ms generated (original kept audio was {step['target_duration_hint_ms']}ms, drift {drift_ms:+}ms)")
+        print(
+            f"  -> {actual_duration_ms}ms generated (target was "
+            f"{step['target_duration_hint_ms']}ms, drift {drift_ms:+}ms)"
+        )
 
     with open(manifest_path, "w", encoding="utf-8") as f:
         json.dump(manifest, f, indent=2, ensure_ascii=False)
