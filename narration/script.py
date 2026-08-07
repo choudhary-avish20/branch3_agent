@@ -69,7 +69,87 @@ def compute_kept_duration_in_range(start_ms: int, end_ms: int, keep_spans: List[
     return total
 
 
-# ---- Prompt + LLM call --------------------------------------------------------
+# ---- Groundedness check (post-hoc, no extra model call) ----------------------
+# Same regex-derived entity approach as knowledge.py's extract_entities --
+# cheap exact-match terms that let us catch a rewrite introducing facts
+# absent from the original narration, without a second LLM call.
+
+import re
+
+_IGNORED_ENTITY_WORDS = {
+    "about", "after", "before", "choose", "click", "from", "into", "that",
+    "their", "then", "these", "this", "using", "with",
+}
+
+
+def extract_entities(text: str, limit: int = 20) -> set:
+    candidates = re.findall(r"\b(?:[A-Z][A-Za-z0-9_-]{1,}|[a-z][a-z0-9_-]{4,})\b", text)
+    result = set()
+    for candidate in candidates:
+        normalized = candidate.lower()
+        if normalized in _IGNORED_ENTITY_WORDS:
+            continue
+        result.add(normalized)
+        if len(result) == limit:
+            break
+    return result
+
+
+def find_ungrounded_entities(original_narration: str, script_text: str) -> set:
+    """Entities present in the rewrite but absent from the original narration
+    -- a cheap signal for hallucinated detail. Only meaningful when there
+    WAS original narration; description-based steps have nothing to check
+    the rewrite against, so callers should skip this for those."""
+    if not original_narration:
+        return set()
+    original_entities = extract_entities(original_narration)
+    rewritten_entities = extract_entities(script_text)
+    return rewritten_entities - original_entities
+
+
+# ---- Prompt + local LLM call --------------------------------------------------
+
+DEFAULT_OLLAMA_URL = "http://localhost:11434"
+
+# Rough spoken-narration pace used to translate a target duration into a
+# target word count for the prompt -- keeps the rewritten script's length
+# in the right ballpark for Phase 5/6 re-timing, instead of discovering a
+# mismatch after TTS generation.
+WORDS_PER_MINUTE = 150
+
+
+def _ollama_chat(ollama_url: str, model: str, prompt: str, schema: dict) -> str:
+    """POST to Ollama's /api/chat with a JSON schema in `format` -- same
+    structured-output pattern used in chat/bot.py, chat/retrieve.py, and
+    pipeline/edit.py."""
+    import urllib.error
+    import urllib.request
+
+    payload = json.dumps({
+        "model": model,
+        "messages": [{"role": "user", "content": prompt}],
+        "format": schema,
+        "stream": False,
+        "options": {"temperature": 0.3},  # slight creativity for natural phrasing, still mostly deterministic
+    }).encode("utf-8")
+    request = urllib.request.Request(
+        f"{ollama_url.rstrip('/')}/api/chat", data=payload,
+        headers={"Content-Type": "application/json"}, method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=90) as response:
+            result = json.loads(response.read().decode("utf-8"))
+    except urllib.error.URLError as error:
+        raise RuntimeError(
+            f"Could not reach Ollama for chat. Is `ollama serve` running and "
+            f"`ollama pull {model}` done? ({error.reason})"
+        ) from error
+
+    content = result.get("message", {}).get("content")
+    if not content:
+        raise RuntimeError("Ollama returned an empty chat response.")
+    return content
+
 
 def build_prompt(steps_with_narration: List[dict]) -> str:
     step_blocks = []
@@ -79,10 +159,13 @@ def build_prompt(steps_with_narration: List[dict]) -> str:
             if s["original_narration"]
             else "ORIGINAL NARRATION: (none -- the user didn't say anything during this step)"
         )
+        target_words = max(5, round(s["target_duration_hint_ms"] / 1000 / 60 * WORDS_PER_MINUTE))
         step_blocks.append(
             f'STEP {s["step_index"]}: "{s["title"]}"\n'
             f'Description: {s["description"]}\n'
-            f'{narration_note}'
+            f'{narration_note}\n'
+            f'TARGET LENGTH: approximately {target_words} words '
+            f'(so the voiceover fits the original {s["target_duration_hint_ms"]/1000:.1f}s of footage for this step)'
         )
 
     joined = "\n\n".join(step_blocks)
@@ -98,6 +181,10 @@ based on the steps below. For EACH step, write a rewritten narration script:
   1-2 sentence description of what's happening, based on the step's title
   and description only -- something a viewer would find helpful to hear,
   not just a dry restatement of the title.
+- Try to match each step's TARGET LENGTH reasonably closely -- it exists so
+  the new voiceover fits the original footage without needing awkward
+  speed-ups or freezes downstream. Prioritize clarity over hitting an exact
+  count, but don't ignore it either.
 - Keep the tone consistent across all steps: clear, friendly, professional,
   as if narrating a product walkthrough.
 - Do not add a greeting or sign-off unless the original narration had one.
@@ -108,26 +195,16 @@ STEPS:
 """
 
 
-def rewrite_scripts(steps_with_narration: List[dict], model_name: str, api_key: str) -> dict:
-    from google import genai
-
+def rewrite_scripts(steps_with_narration: List[dict], model_name: str, ollama_url: str) -> dict:
     prompt = build_prompt(steps_with_narration)
+    content = _ollama_chat(ollama_url, model_name, prompt, RewrittenScript.model_json_schema())
 
-    client = genai.Client(api_key=api_key)
-    response = client.models.generate_content(
-        model=model_name,
-        contents=prompt,
-        config={
-            "response_mime_type": "application/json",
-            "response_schema": RewrittenScript,
-        },
-    )
-    response_text = response.text
-    if not response_text:
-        raise RuntimeError("Gemini returned an empty response while rewriting the script.")
+    try:
+        result = RewrittenScript.model_validate_json(content)
+    except (TypeError, ValueError) as error:
+        raise RuntimeError(f"Local model returned an invalid script response: {error}") from error
 
-    result = json.loads(response_text)
-    return {s["step_index"]: s["script_text"] for s in result.get("steps", [])}
+    return {s.step_index: s.script_text for s in result.steps}
 
 
 # ---- Main --------------------------------------------------------------------
@@ -136,8 +213,12 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Rewrite narration into a voiceover script per step.")
     parser.add_argument("session_folder", type=str)
     parser.add_argument(
-        "--model", type=str, default="gemini-2.5-flash",
-        help="Gemini model to use (default: gemini-2.5-flash)",
+        "--model", type=str, default="phi4-mini",
+        help="Local Ollama model to use (default: phi4-mini)",
+    )
+    parser.add_argument(
+        "--ollama-url", type=str, default=DEFAULT_OLLAMA_URL,
+        help=f"Ollama server URL (default: {DEFAULT_OLLAMA_URL})",
     )
     args = parser.parse_args()
 
@@ -152,13 +233,14 @@ def main() -> None:
             print(f"ERROR: {path.name} not found in {session_folder}", file=sys.stderr)
             sys.exit(1)
 
-    # Earlier stages accept GEMINI_KEY, while Gemini's SDK convention is
-    # GEMINI_API_KEY. Supporting both keeps the pipeline configuration
-    # consistent and lets the client receive the resolved key explicitly.
-    api_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GEMINI_KEY")
-    if not api_key:
+    import urllib.error
+    import urllib.request
+    try:
+        urllib.request.urlopen(f"{args.ollama_url.rstrip('/')}/api/tags", timeout=5)
+    except urllib.error.URLError:
         print(
-            "ERROR: GEMINI_API_KEY or GEMINI_KEY environment variable not set.",
+            f"ERROR: could not reach Ollama at {args.ollama_url}. Start it with `ollama serve`, "
+            f"and make sure `ollama pull {args.model}` has been run.",
             file=sys.stderr,
         )
         sys.exit(1)
@@ -185,18 +267,30 @@ def main() -> None:
             ),
         })
 
-    print(f"Rewriting scripts for {len(steps_with_narration)} step(s) via {args.model}...")
-    rewritten_by_index = rewrite_scripts(steps_with_narration, args.model, api_key)
+    print(f"Rewriting scripts for {len(steps_with_narration)} step(s) via local model '{args.model}'...")
+    rewritten_by_index = rewrite_scripts(steps_with_narration, args.model, args.ollama_url)
 
     output = []
+    flagged_count = 0
     for s in steps_with_narration:
         script_text = rewritten_by_index.get(s["step_index"], s["original_narration"] or s["description"])
+
+        ungrounded = find_ungrounded_entities(s["original_narration"], script_text)
+        if ungrounded:
+            flagged_count += 1
+            print(
+                f"  WARNING: step {s['step_index']} ('{s['title']}') rewrite introduces terms "
+                f"not present in the original narration: {sorted(ungrounded)} -- review before rendering.",
+                file=sys.stderr,
+            )
+
         output.append({
             "step_index": s["step_index"],
             "title": s["title"],
             "script_text": script_text,
             "target_duration_hint_ms": s["target_duration_hint_ms"],
             "had_original_narration": bool(s["original_narration"]),
+            "possibly_ungrounded_terms": sorted(ungrounded) if ungrounded else [],
         })
 
     with open(script_path, "w", encoding="utf-8") as f:
@@ -206,6 +300,11 @@ def main() -> None:
     print(f"\nDone. Wrote {len(output)} step script(s) to {script_path}")
     if no_narration_count:
         print(f"({no_narration_count} step(s) had no original narration -- description-based script generated instead)")
+    if flagged_count:
+        print(
+            f"({flagged_count} step(s) flagged with possibly ungrounded terms -- "
+            f"see 'possibly_ungrounded_terms' in {script_path.name} and warnings above)"
+        )
 
 
 if __name__ == "__main__":
