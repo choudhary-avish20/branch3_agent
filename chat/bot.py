@@ -37,7 +37,7 @@ import uvicorn
 
 from retrieve import retrieve, DEFAULT_OLLAMA_URL
 
-MODEL_NAME = "phi4-mini"  # local via Ollama -- replaces Gemini entirely for Phase 8
+MODEL_NAME = "qwen3:1.7b"  # local via Ollama -- replaces Gemini entirely for Phase 8
 
 
 def _ollama_chat(ollama_url: str, model: str, prompt: str, schema: dict) -> str:
