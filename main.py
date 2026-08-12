@@ -1,6 +1,6 @@
 """
 usage:
-    python main.py serve  <session>
+    python main.py run  <session>
 """
 
 from __future__ import annotations
@@ -26,7 +26,7 @@ class Phase:
     outputs: tuple[str, ...]
     description: str
 
-
+breakpoint()
 PHASES = {
     0: Phase(
         0,
@@ -36,6 +36,7 @@ PHASES = {
         ("recording.webm", "event-log.json"),
         "Chrome extension capture (performed outside Python).",
     ),
+    
     1: Phase(1, "transcribe", ROOT_DIR / "pipeline" / "transcribe.py", ("recording.webm",), ("transcript.json",), "Extract audio and create a timestamped transcript."),
     2: Phase(2, "outline", ROOT_DIR / "pipeline" / "outline.py", ("transcript.json", "event-log.json"), ("outline.json",), "Infer the objective and timestamped demo steps."),
     3: Phase(3, "edit", ROOT_DIR / "edits" / "edit.py", ("recording.webm", "transcript.json", "outline.json"), ("edit_decisions.json",), "Generate silence and semantic edit decisions."),
@@ -44,6 +45,7 @@ PHASES = {
     6: Phase(6, "render", ROOT_DIR / "edits" / "render.py", ("recording.webm", "outline.json", "edit_decisions.json", "voiceover_manifest.json"), ("final_video.mp4",), "Render the edited, retimed video."),
     7: Phase(7, "knowledge", ROOT_DIR / "chat" / "knowledge.py", ("outline.json", "voiceover_manifest.json", "final_video.mp4"), ("kb_index.json",), "Build the final-video timestamp knowledge base."),
     8: Phase(8, "chat", ROOT_DIR / "chat" / "bot.py", ("kb_index.json",), (), "Start the FastAPI question-answering server."),
+    # 9:Phase(9,h)
 }
 
 PREVIEW_SCRIPT = ROOT_DIR / "edits" / "preview.py"
